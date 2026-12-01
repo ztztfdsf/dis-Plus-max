@@ -267,24 +267,34 @@
    * 手动翻转 → 重编 (纯本地零流量); 超时没结论 → 现场审查先编一版占位。
    * 放行统一走 send-intent (Enter/按钮/POST) 与 45s TTL。 */
   function preencode(item) {
-    if (item.state !== 'held' || item.encoding) return;
+    if (item.state !== 'held') return;
+    /* 【代号防串】翻转会立刻重编, 但上一份编码还在飞 —— 它跑完必须作废,
+     * 否则会把旧结论写回 preBody, 发出主人已经否掉的图 (旧版真 bug)。 */
+    const gen = item.gen = (item.gen || 0) + 1;
     item.encoding = true;
-    (async () => {
+    item.prePromise = (async () => {
       try {
         const d = decisionFor(item);
         const act = d
           ? { obfuscate: !!d.obfuscate, score: d.score == null ? null : d.score, source: 'pre:' + (d.manual ? 'manual' : 'auto') }
           : null;
-        if (act) { await encodeInto(item, act); item.encoded = true; rec({ ev: 'pre-encode', id: item.id, as: act.obfuscate ? '混淆图' : '原图', source: act.source }); }
+        if (act) {
+          await encodeInto(item, act, gen);
+          if (gen === item.gen) { item.encoded = true; rec({ ev: 'pre-encode', id: item.id, as: act.obfuscate ? '混淆图' : '原图', source: act.source }); }
+        }
       } catch (e) {
         rec({ ev: 'pre-encode-err', id: item.id, err: String(e && e.message || e) });
-      } finally { item.encoding = false; }
+      } finally { if (gen === item.gen) item.encoding = false; }
     })();
+    return item.prePromise;
   }
   /* releaseOne 的编码体抽取成可复用函数: 结论 → body (或 null=原图) */
-  async function encodeInto(item, act) {
+  async function encodeInto(item, act, gen) {
+    const g = gen == null ? (item.gen || 0) : gen;
     let body = null;
-    const img = await FMT.blobToImageData(new Blob([item.u8], { type: item.mime }));
+    /* 【复用已解码数据】登记阶段已经为了算指纹把这张图解过一次 (blobToImageData),
+     * 这里再解一次等于同一张图开销翻倍 —— 主流尺寸下就是上传"特别慢"的来源。 */
+    const img = item.imgData || await FMT.blobToImageData(new Blob([item.u8], { type: item.mime }));
     if (act.obfuscate && !Core.detectMeta(img, cfg.salt)) {
       const t0 = Date.now();
       const src = cfg.maxDim > 0 ? FMT.resizeImageData(img, cfg.maxDim) : img;
@@ -295,6 +305,7 @@
       body = await blob.arrayBuffer();
       rec({ ev: 'encode', id: item.id, in: item.u8.length, out: body.byteLength, ms: Date.now() - t0 });
     }
+    if (g !== (item.gen || 0)) return null;      // 期间翻转了 → 这一份作废
     item.preBody = body;        // null = 原图直通; ArrayBuffer = 混淆体
     item.preAct = act;
     item.preDone = true;        // 编码结论已出 (原图也是结论, 别让超时路径再跑一遍)
@@ -329,8 +340,15 @@
       return;
     }
 
-    /* 预编码产物直接用 —— 按发送那一刻零编码延迟 (双回车根治的核心保证)。
-     * preAct 里的结论就是放行结论 (翻转已把 preBody 重编成最新)。 */
+    /* 【防双跑】预编码还在飞 (decision 稍晚到 / 图大编码慢) 时按了发送:
+     * 旧逻辑会在 legacy 路径【整条重编一遍】→ 主线程双份重活, 发送明显变慢。
+     * 修: 等正在飞的那一份跑完, 直接用它的产物。 */
+    /* 翻转随时可能插进来换掉 prePromise → 等到真的有一份可用结论为止 (最多 4 轮) */
+    for (let i = 0; i < 4 && !item.preAct && item.prePromise && item.state === 'held'; i++) {
+      const p = item.prePromise;
+      try { await p; } catch (e) {}
+      if (item.prePromise === p) break;
+    }
     if (item.preAct) {
       const body0 = item.preBody, act0 = item.preAct;
       /* 放行前终检 (aborted) 同样适用 */
@@ -356,7 +374,7 @@
 
     let body = null, label = '原图', why = '';
     try {
-      const img = await FMT.blobToImageData(new Blob([item.u8], { type: item.mime }));
+      const img = item.imgData || await FMT.blobToImageData(new Blob([item.u8], { type: item.mime }));
       if (Core.detectMeta(img, cfg.salt)) {
         why = 'already-moe';
       } else {
@@ -645,6 +663,7 @@
           try { ck = Core.contentKey(u8); } catch (e) {}
           try {
             const im = await FMT.blobToImageData(new Blob([u8], { type: realMime }));
+            placeholder.imgData = im;          // 缓存解码结果, 编码阶段不再重复解码
             fp = Core.perceptualTag(im);
           } catch (e) {}
           dropStale();
@@ -668,13 +687,13 @@
               (async () => {
                 try {
                   const Review = window.__MoeGuardReview;
-                  const img = await FMT.blobToImageData(new Blob([placeholder.u8], { type: placeholder.mime }));
+                  const img = placeholder.imgData || await FMT.blobToImageData(new Blob([placeholder.u8], { type: placeholder.mime }));
                   const act = Review
                     ? await Review.resolveAction(img, placeholder.ck ? [] : decisions, cfg, { tag: Core.perceptualTag, tagMatches: Core.tagMatches, remoteFn: remoteScore })
                         .catch(() => ({ obfuscate: true, score: 1, source: 'fallback' }))
                     : { obfuscate: true, score: 1, source: 'no-review' };
-                  await encodeInto(placeholder, act);
-                  rec({ ev: 'pre-encode', id: placeholder.id, as: act.obfuscate ? '混淆图' : '原图', source: 'timeout:' + act.source });
+                  await encodeInto(placeholder, act, placeholder.gen || 0);
+                  if (placeholder.preDone) rec({ ev: 'pre-encode', id: placeholder.id, as: act.obfuscate ? '混淆图' : '原图', source: 'timeout:' + act.source });
                 } catch (e) { rec({ ev: 'pre-encode-err', id: placeholder.id, err: String(e && e.message || e) }); }
               })();
             }
@@ -809,8 +828,8 @@
             const hit = (flip.ck && h.ck === flip.ck) ||
                         (!flip.ck && flip.fp && h.fp && Core.tagMatches && Core.tagMatches(h.fp, flip.fp));
             if (!hit) continue;
-            h.preBody = null; h.preAct = null;      // 旧编码作废
-            preencode(h);
+            h.preBody = null; h.preAct = null; h.preDone = false;   // 旧编码作废
+            preencode(h);          // 期间还在飞的旧编码由 gen 代号作废, 不会写回
             rec({ ev: 'flip-reencode', id: h.id });
           }
         }

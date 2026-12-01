@@ -72,75 +72,75 @@
   }
 
   /* ---------- base64 / blob ---------- */
-  function b64ToBlob(b64, mime) {
+  function bytesFromBase64(b64) {
     const bin = atob(b64);
     const u8 = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
-    return new Blob([u8], { type: mime || 'image/png' });
+    return u8;
   }
   function blobToDataUrl(blob) {
     return new Promise((res) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.readAsDataURL(blob); });
   }
 
-  /* ---------- 抓图 (后台代抓, 绕 CORS; 支持 Range 只取头部) ----------
-   * 【必须自带超时】Firefox 的 event page 在 fetch 途中被挂起/终止时,
-   *   sendMessage 的回调可能永远不来 (消息通道随后台页一起死, 不回调也不报错)。
-   *   没有超时 → decodeUrl 的 Promise 永远挂着, 还进了 cache → 这张图永久
-   *   pending, 之后每轮扫描都跳过 (new=0), 看上去就是「突然不解码了」。
-   * 【后台失败 → 直接 fetch 兜底】Firefox 的内容脚本带 host 权限时可绕 CORS
-   *   直接跨域抓; Chrome 会被页面 CSP 拦, 那时回报两条路的错误便于诊断。 */
-  function fetchDirect(url, range) {
-    /* 【credentials: 'omit'】附件 URL 是签名制 (ex/is/hm), 不需要 cookie。
-     * 带 include 的跨域 fetch 会被 CORS 拒绝 (ACAO:* 不允许 credentials),
-     * Firefox 报 TypeError: NetworkError —— 2026-12-01 实测根因之一。 */
-    const opt = { credentials: 'omit', cache: 'no-store' };
-    if (range) opt.headers = { Range: 'bytes=' + range };
-    return fetch(url, opt)
-      .then(async (r) => {
-        if (!r.ok && r.status !== 206) throw new Error('HTTP ' + r.status);
-        /* 拷成本 realm 再切: 隔离世界里 r.arrayBuffer() 的 buffer 属于页面 realm,
-         * 对它的视图调 subarray 会报 Permission denied to access property "constructor"。 */
-        const raw = new Uint8Array(await r.arrayBuffer());
-        const buf = new Uint8Array(raw.length);
-        buf.set(raw);
-        let bin = '';
-        for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
-        return { ok: true, base64: btoa(bin), mime: r.headers.get('content-type') || 'image/png' };
-      })
-      .catch((e) => ({ ok: false, error: String(e) }));
+  /* Firefox content 直抓签名附件，无需等待事件页，也不来回转 base64。
+   * 其他扩展优先后台 (页面 CSP 可能阻断)，超过 1.2s 才发一笔直抓兜底。 */
+  async function fetchDirect(url, range, signal) {
+    try {
+      const opt = { credentials: 'omit', cache: 'no-store', signal };
+      if (range) opt.headers = { Range: 'bytes=' + range };
+      const r = await fetch(url, opt);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const raw = new Uint8Array(await r.arrayBuffer());
+      let bytes = raw;
+      if (FMT.crossRealm) { bytes = new Uint8Array(raw.length); bytes.set(raw); }
+      return { ok: true, bytes, mime: r.headers.get('content-type') || 'image/png' };
+    } catch (e) { return { ok: false, error: String(e) }; }
   }
   function fetchImg(url, range) {
-    return new Promise((res) => {
-      let done = false;
-      let bgTimer = null;
-      const finish = (r) => { if (!done) { done = true; clearTimeout(timer); if (bgTimer) clearTimeout(bgTimer); res(r); } };
+    return new Promise((resolve) => {
+      const ctl = new AbortController();
+      let done = false, direct = false, bg = false, directErr = '', bgErr = '', hedge;
       const timer = setTimeout(() => finish({ ok: false, error: 'timeout:12s' }), 12000);
-      if (EXT) {
-        let sent = false;
-        let bgReplied = false;
-        /* 【Firefox MV3 event page 死信】sendMessage 的 callback 在事件页
-         * 睡死/重启丢失时【永远不会触发】(不是 reject, 是无声消失) —— 旧代码
-         * 把 fetchDirect 兜底放在 callback 里, 兜底也跟着一起死, 图片永久
-         * pending (2026-12-01 实测 last=fetch-fail:timeout:12s 的根因)。
-         * 修: 后台 2.5s 没回音就【自己动手】直接 fetch, 谁先回来用谁。 */
-        bgTimer = setTimeout(() => {
-          if (bgReplied) return;
-          fetchDirect(url, range).then((d) => { if (d && d.ok) finish(d); });
-        }, 2500);
+      function finish(r) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        clearTimeout(hedge);
+        ctl.abort();
+        resolve(r);
+      }
+      function failed() {
+        if (directErr && (!EXT || bgErr)) finish({ ok: false, error: [directErr, bgErr].filter(Boolean).join(' | ').slice(0, 160) });
+      }
+      function startDirect() {
+        if (done || direct) return;
+        direct = true;
+        fetchDirect(url, range, ctl.signal).then((r) => {
+          if (done) return;
+          if (r.ok) return finish(r);
+          directErr = 'direct:' + r.error;
+          if (EXT) startBg();
+          failed();
+        });
+      }
+      function startBg() {
+        if (done || bg) return;
+        bg = true;
+        function bgFailed(reason) { bgErr = 'bg:' + reason; startDirect(); failed(); }
         try {
           chrome.runtime.sendMessage({ action: 'fetchImg', url, range }, (r) => {
-            bgReplied = true;
-            const le = chrome.runtime.lastError;   // 必须先读, 否则控制台刷警告
-            if (r && r.ok) { finish(r); return; }
-            const bgErr = (r && r.error) || (le && le.message) || 'no-reply';
-            fetchDirect(url, range).then((d) =>
-              finish(d.ok ? d : { ok: false, error: ('bg:' + bgErr + ' | direct:' + (d.error || '?')).slice(0, 160) }));
+            const le = chrome.runtime.lastError;
+            if (done) return;
+            if (r && r.ok && r.base64) {
+              try { return finish({ ok: true, bytes: bytesFromBase64(r.base64), mime: r.mime }); }
+              catch (e) { return bgFailed(String(e)); }
+            }
+            bgFailed((r && r.error) || (le && le.message) || 'no-reply');
           });
-          sent = true;
-        } catch (e) {}
-        if (sent) return;
+        } catch (e) { bgFailed(String(e)); }
       }
-      fetchDirect(url, range).then(finish);
+      if (!EXT || FMT.crossRealm) startDirect();
+      else { hedge = setTimeout(startDirect, 1200); startBg(); }
     });
   }
   function tele(data) { if (EXT) { try { chrome.runtime.sendMessage({ action: 'moe-telemetry', data }); } catch (e) {} } }
@@ -223,19 +223,21 @@
    * 尺寸整除作为辅助兜底 (兼容旧版无标记块的图)。
    * -------------------------------------------------- */
   const prefilterCache = new Map(); // url → Promise<'moe'|'legacy'|'no'|'retry'>
+  const fullBytes = new Map();      // url → {bytes, mime}: 预筛时顺手拿到的完整字节, 解码时复用
   let prefilterErr = '';            // 最近一次预筛失败的真实原因 (进诊断面板, 不能再吞)
   function prefilter(url) {
     if (prefilterCache.has(url)) return prefilterCache.get(url);
     const p = (async () => {
       const fr = await fetchImg(url, '0-127');
-      if (!fr.ok || !fr.base64) {            // 抓不到字节 ≠ 不是喵图
+      if (!fr.ok || !fr.bytes.length) {      // 抓不到字节 ≠ 不是喵图
         prefilterErr = (fr && fr.error) || 'no-bytes';
         stamp('pre', prefilterErr);
         return 'retry';
       }
-      const bin = atob(fr.base64);
-      const b = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) b[i] = bin.charCodeAt(i);
+      const b = fr.bytes;
+      /* 【省一趟网络】CDN 忽略 Range 时会把整个文件回给我们 (GCS 有时不走 206),
+       * 这些字节就是完整原图 —— 留着给解码直接用, 不再重复下载一整张。 */
+      if (b.length > 128 && b.length < 12 * 1024 * 1024 && fullBytes.size < 32) fullBytes.set(url, { bytes: b, mime: fr.mime });
       if (!Core.isPng(b)) return 'no';
       const mk = Core.pngReadMarker(b, cfg.salt);
       if (mk) return mk.saltOk ? 'moe' : 'no';
@@ -286,17 +288,16 @@
         if (pre === 'no') return { status: 'not-moe' };
         if (pre === 'retry') return { status: 'fetch-fail', error: 'prefilter:' + (prefilterErr || '?') };
       }
-      const fr = await fetchImg(origUrl);
-      if (!fr.ok) return { status: 'fetch-fail', error: fr.error };
+      let fr = fullBytes.get(origUrl);
+      if (fr) fullBytes.delete(origUrl);          // 用完即弃, 不长期占内存
+      if (!fr) {
+        fr = await fetchImg(origUrl);
+        if (!fr.ok) return { status: 'fetch-fail', error: fr.error };
+      }
       // 元数据 (ComfyUI workflow 等) 在 moMt chunk 里, 从原始字节提取 → 解码后写回还原图
       let metaChunks = null;
-      try {
-        const bs = atob(fr.base64);
-        const rb = new Uint8Array(bs.length);
-        for (let i = 0; i < bs.length; i++) rb[i] = bs.charCodeAt(i);
-        metaChunks = Core.pngReadMetaChunks ? Core.pngReadMetaChunks(rb) : null;
-      } catch (e) { metaChunks = null; }
-      const img = await FMT.blobToImageData(b64ToBlob(fr.base64, fr.mime));
+      try { metaChunks = Core.pngReadMetaChunks ? Core.pngReadMetaChunks(fr.bytes) : null; } catch (e) {}
+      const img = await FMT.blobToImageData(new Blob([fr.bytes], { type: fr.mime || 'image/png' }));
       const dec = Core.decodeImage(img, { salt: cfg.salt });
       if (!dec.ok) return { status: dec.reason };
       const blob = await FMT.decodedToBlob(dec, metaChunks || []);
@@ -472,48 +473,72 @@
    *   3. 全局并发上限 MAX_INFLIGHT, 超出的留到下一轮 (扫描每 1.2s 就跑)
    * 视窗判定用 getBoundingClientRect + innerHeight: 扫描本来就周期性跑,
    *   不需要再养一个 IntersectionObserver。 */
-  const MAX_INFLIGHT = 4;
+  const MAX_INFLIGHT = 6;
   let inflight = 0;
-  function queueDecode(img, raw) {
-    const orig = DEV_ANY_IMAGE && !isAttachment(raw) ? raw : toOriginalUrl(raw);
+  /* 【2026-12 队列化】旧版一次扫描把候选铺满 inflight, 谁先完成都不会补位,
+   *   必须等下一轮扫描 (2.4s) 才继续 → 图多时体感就是"解码很慢"。
+   *   改成常驻队列: 每一笔落地立刻补位, 扫描只是往队列里加活。 */
+  const decodeQueue = [];    // [{img, raw, orig, dist}]
+  function pumpDecode() {
+    while (inflight < MAX_INFLIGHT && decodeQueue.length) {
+      const job = decodeQueue.shift();
+      if (!job.img || !job.img.isConnected) continue;   // 滚出DOM的活直接丢
+      inflight++;
+      runDecode(job).finally(() => { inflight--; pumpDecode(); });
+    }
+  }
+  function queueDecode(img, raw, dist) {
     img.dataset.moeScan = 'pending';
     img.dataset.moeScanSrc = raw;
-    inflight++;
-    decodeUrl(orig).then((r) => {
-      inflight--;
-      try {
-        stamp('last', r.status + (r.error ? ':' + String(r.error).slice(0, 90) : ''));
-        if (r.status === 'decoded' && r.blob) {
-          applyDecoded(img, raw, r);
-        } else if (r.status === 'resized') {
-          img.dataset.moeScan = 'resized';
-          tagAvatar(img, 'resized', false);
-        } else if (r.status === 'bad-salt') {
-          img.dataset.moeScan = 'bad-salt';
-          tagAvatar(img, 'bad-salt', false);
-        } else if (r.status === 'fetch-fail') {
-          // 瞬时失败: 清掉标记 → 下一轮重试 (不能一次失败就永不再试)
-          delete img.dataset.moeScan;
-          delete img.dataset.moeScanSrc;
-        } else {
-          img.dataset.moeScan = r.status || 'no';
-          // 普通图: 在大图弹窗里就拉原图 (长图不再被降采样糊掉)
-          if (img.closest('[class*="carouselModal"], [class*="imageDetails"]')) upgradeFullRes(img);
-        }
-      } catch (e) { stamp('err', 'apply:' + e.message); }
-    }).catch((e) => {
-      inflight--;
-      delete img.dataset.moeScan;
-      delete img.dataset.moeScanSrc;
+    const orig = DEV_ANY_IMAGE && !isAttachment(raw) ? raw : toOriginalUrl(raw);
+    decodeQueue.push({ img, raw, orig, dist: dist | 0 });
+    /* 新进队的一律按距离重排: 视口里的永远先跑 (滚回去时立刻出图) */
+    decodeQueue.sort((a, b) => a.dist - b.dist);
+    pumpDecode();
+  }
+  async function runDecode(job) {
+    const { img, raw, orig } = job;
+    let r;
+    try { r = await decodeUrl(orig); }
+    catch (e) {
+      delete img.dataset.moeScan; delete img.dataset.moeScanSrc;
       stamp('err', 'dec:' + (e && e.message));
-    });
+      return;
+    }
+    try {
+      stamp('last', r.status + (r.error ? ':' + String(r.error).slice(0, 90) : ''));
+      if (r.status === 'decoded' && r.blob) {
+        applyDecoded(img, raw, r);
+      } else if (r.status === 'resized') {
+        img.dataset.moeScan = 'resized';
+        tagAvatar(img, 'resized', false);
+      } else if (r.status === 'bad-salt') {
+        img.dataset.moeScan = 'bad-salt';
+        tagAvatar(img, 'bad-salt', false);
+      } else if (r.status === 'fetch-fail') {
+        /* 瞬时失败: 清掉标记 → 下一轮重试 (不能一次失败就永不再试) */
+        delete img.dataset.moeScan;
+        delete img.dataset.moeScanSrc;
+      } else {
+        img.dataset.moeScan = r.status || 'no';
+        // 普通图: 在大图弹窗里就拉原图 (长图不再被降采样糊掉)
+        if (img.closest('[class*="carouselModal"], [class*="imageDetails"]')) upgradeFullRes(img);
+      }
+    } catch (e) { stamp('err', 'apply:' + e.message); }
   }
   function scanImages() {
     if (!cfg.autoDecode) { stamp('scan', 'off'); return; }
+    /* 【2026-12 高效扫描】不再 querySelectorAll 全文档 (大频道 1.2s 一轮拖死主线程):
+     * ① 只扫「消息媒体容器」里的 img (clickableWrapper/mediaArea/imageWrapper + 弹窗)
+     * ② 视口 ±50% 余量之外直接不碰 (rect 只对容器算, 数量少一个量级)
+     * ③ 新图入场靠 MutationObserver 即时踢, 轮询只是兜底 */
     let imgs;
-    try { imgs = document.querySelectorAll(MSG_IMG_SEL); } catch (e) { stamp('err', 'sel:' + e.message); return; }
+    try {
+      imgs = document.querySelectorAll('[class*="clickableWrapper"] img, [class*="mediaArea"] img, [class*="imageWrapper"] img, [class*="carouselModal"] img, [class*="imageDetails"] img, [data-list-id="chat-messages"] img');
+    } catch (e) { stamp('err', 'sel:' + e.message); return; }
     let pend = 0, skip = 0, far = 0;
     const vh = window.innerHeight || 800;
+    const vTop = -(vh * 0.5), vBottom = vh * 1.5;   // 视口 ±50% 余量
     const cand = [];
     for (const img of imgs) {
       /* 占位模糊图跳过 (2026+ lazyImg: 占位与真图是两个 <img>, 治占位图会打架) */
@@ -532,23 +557,21 @@
       }
       // 这张图之前已经解过 (列表里的缩图) → 同步置换, 不给混淆图任何亮相机会
       if (swapIfKnown(img)) continue;
-      // 到视窗的距离 (0 = 在视窗内); 大图弹窗模态恒在视窗内
+      // 视口 ±50% 余量 (先对容器算一次, 命中才算图的) —— 弹窗模态恒在视窗内
       let dist = 0;
       try {
-        const r = img.getBoundingClientRect();
+        const host = img.closest('[class*="clickableWrapper"], [class*="mediaArea"], [class*="imageWrapper"]') || img;
+        const r = host.getBoundingClientRect();
+        if (r.bottom < vTop) { far++; continue; }
+        if (r.top > vBottom) { far++; continue; }
         dist = r.bottom < 0 ? -r.bottom : (r.top > vh ? r.top - vh : 0);
       } catch (e) {}
-      if (dist > vh * 2) { far++; continue; }        // 两屏以外不抓, 滚近了再说
       cand.push({ img, raw, dist });
     }
     // 视窗优先: 离视窗越近越先解; 并发挤满就留到下一轮
     cand.sort((a, b) => a.dist - b.dist);
-    for (const c of cand) {
-      if (inflight >= MAX_INFLIGHT) break;
-      pend++;
-      queueDecode(c.img, c.raw);
-    }
-    stamp('scan', 'imgs=' + imgs.length + ' new=' + pend + ' skip=' + skip + ' far=' + far + ' q=' + inflight);
+    for (const c of cand) { pend++; queueDecode(c.img, c.raw, c.dist); }
+    stamp('scan', 'imgs=' + imgs.length + ' new=' + pend + ' skip=' + skip + ' far=' + far + ' q=' + inflight + ' wait=' + decodeQueue.length);
   }
 
   /* ---------- 输入框预览: 【先审查 → 再决定混不混】----------
@@ -1445,7 +1468,7 @@
           if (!dataUrl) {
             // 未混淆的图 (或解码失败): 直接拿 CDN 原尺寸字节
             const fr = await fetchImg(orig);
-            if (fr && fr.ok && fr.base64) dataUrl = 'data:' + (fr.mime || 'image/png') + ';base64,' + fr.base64;
+            if (fr.ok) dataUrl = await blobToDataUrl(new Blob([fr.bytes], { type: fr.mime || 'image/png' }));
           }
           if (!dataUrl) continue;
           const name = fileNameOf(srcUrl, b.idx);
@@ -2330,19 +2353,23 @@
   }
   function loop() {
     try {
-      detectMyId(); scanImages(); retagAll(); badgeComposerPreviews();
+      detectMyId(); scanImages();
+      if (domDirty) { retagAll(); domDirty = false; }
+      badgeComposerPreviews();
       /* 名单不需要每轮都重扫 (80 条消息的 DOM), 2.4s 一次就够;
        * chip 转换很轻 (输入拢一共几张), 每轮都跑。 */
       emoTick = (emoTick + 1) % 2;
       if (emoTick === 0) addCopyButtons();              // 复制钮不必每轮重扫 DOM
     } catch (e) { stamp('err', 'loop:' + e.message); }
-    setTimeout(loop, 1200);
+    setTimeout(loop, 2400);   // 1.2s → 2.4s: 新图入场有 MutationObserver 即时兜, 轮询只扫漏
   }
 
   /** 新图入场就立即扫 (不等下一轮轮询) — 合并触发避免拖动时抖 */
+  let domDirty = true;    // MutationObserver 置位: 有变化才重打标, 省一半 DOM 活
   let watchTimer = 0;
   function watchImages() {
     const kick = () => {
+      domDirty = true;
       if (watchTimer) return;
       watchTimer = setTimeout(() => {
         watchTimer = 0;

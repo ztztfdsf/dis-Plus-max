@@ -96,9 +96,11 @@
       return { ok: true, bytes, mime: r.headers.get('content-type') || 'image/png' };
     } catch (e) { return { ok: false, error: String(e) }; }
   }
-  function fetchImg(url, range) {
+  function fetchImg(url, range, opts) {
     return new Promise((resolve) => {
-      const ctl = new AbortController();
+      /* 外部可以传入 AbortController: 预筛判定"不是喵图"时, 顺带把正在跑的整图请求掐掉 */
+      const extCtl = opts && opts.ctl;
+      const ctl = extCtl || new AbortController();
       let done = false, direct = false, bg = false, directErr = '', bgErr = '', hedge;
       const timer = setTimeout(() => finish({ ok: false, error: 'timeout:12s' }), 12000);
       function finish(r) {
@@ -106,7 +108,7 @@
         done = true;
         clearTimeout(timer);
         clearTimeout(hedge);
-        ctl.abort();
+        if (!extCtl) ctl.abort();
         resolve(r);
       }
       function failed() {
@@ -222,11 +224,12 @@
    * 普通图片/表情/头像永不会被完整下载或解码 → 不影响正常交流。
    * 尺寸整除作为辅助兜底 (兼容旧版无标记块的图)。
    * -------------------------------------------------- */
-  const prefilterCache = new Map(); // url → Promise<'moe'|'legacy'|'no'|'retry'>
+  const prefilterCache = new Map(); // attachKey → Promise<'moe'|'legacy'|'no'|'retry'>
   const fullBytes = new Map();      // url → {bytes, mime}: 预筛时顺手拿到的完整字节, 解码时复用
   let prefilterErr = '';            // 最近一次预筛失败的真实原因 (进诊断面板, 不能再吞)
   function prefilter(url) {
-    if (prefilterCache.has(url)) return prefilterCache.get(url);
+    const pkey = attachKey(url);
+    if (prefilterCache.has(pkey)) return prefilterCache.get(pkey);
     const p = (async () => {
       const fr = await fetchImg(url, '0-127');
       if (!fr.ok || !fr.bytes.length) {      // 抓不到字节 ≠ 不是喵图
@@ -237,7 +240,7 @@
       const b = fr.bytes;
       /* 【省一趟网络】CDN 忽略 Range 时会把整个文件回给我们 (GCS 有时不走 206),
        * 这些字节就是完整原图 —— 留着给解码直接用, 不再重复下载一整张。 */
-      if (b.length > 128 && b.length < 12 * 1024 * 1024 && fullBytes.size < 32) fullBytes.set(url, { bytes: b, mime: fr.mime });
+      if (b.length > 128 && b.length < 12 * 1024 * 1024 && fullBytes.size < 32) fullBytes.set(attachKey(url), { bytes: b, mime: fr.mime });
       if (!Core.isPng(b)) return 'no';
       const mk = Core.pngReadMarker(b, cfg.salt);
       if (mk) return mk.saltOk ? 'moe' : 'no';
@@ -259,8 +262,8 @@
       stamp('pre', prefilterErr);
       return 'retry';
     });
-    prefilterCache.set(url, p);
-    p.then((v) => { if (v === 'retry') prefilterCache.delete(url); }).catch(() => prefilterCache.delete(url));
+    prefilterCache.set(pkey, p);
+    p.then((v) => { if (v === 'retry') prefilterCache.delete(pkey); }).catch(() => prefilterCache.delete(pkey));
     return p;
   }
 
@@ -281,18 +284,29 @@
     try { return new URL(u, location.href).pathname; } catch (e) { return String(u || ''); }
   }
   function decodeUrl(origUrl, skipPrefilter) {
-    if (cache.has(origUrl)) return cache.get(origUrl);
+    /* 【键 = 附件身份, 不是签名 URL】ex/is/hm 会刷新, 拿完整 URL 当键等于每次都当新图:
+     * 滚回去、开大图、签名续签都会重复下载同一张 (这是"抓图慢"的隐藏来源之一)。 */
+    const key = attachKey(origUrl);
+    if (cache.has(key)) return cache.get(key);
     const p = (async () => {
-      if (!skipPrefilter) {
-        const pre = await prefilter(origUrl);
-        if (pre === 'no') return { status: 'not-moe' };
-        if (pre === 'retry') return { status: 'fetch-fail', error: 'prefilter:' + (prefilterErr || '?') };
+      /* 【两笔请求并行】预筛(128B)与整图以前是串行: 先等一个 RTT 拿头, 再花几百 KB 下载。
+       * 现在同时发: 预筛说"不是喵图"就把整图请求掐掉 (只浪费一小段), 说是就等那份下载。
+       * 喵图是常态路径 → 省掉一整个来回; 预筛本身失败也不再直接影响解码。 */
+      const ctl = new AbortController();
+      const preP = skipPrefilter ? Promise.resolve('moe') : prefilter(origUrl);
+      let frP = null;
+      let fr = fullBytes.get(key);
+      if (fr) fullBytes.delete(key);              // 用完即弃, 不长期占内存
+      else frP = fetchImg(origUrl, null, { ctl }).catch((e) => ({ ok: false, error: String(e) }));
+      const pre = await preP;
+      if (pre === 'no') {
+        try { ctl.abort(); } catch (e) {}
+        if (frP) frP.catch(() => {});
+        return { status: 'not-moe' };
       }
-      let fr = fullBytes.get(origUrl);
-      if (fr) fullBytes.delete(origUrl);          // 用完即弃, 不长期占内存
       if (!fr) {
-        fr = await fetchImg(origUrl);
-        if (!fr.ok) return { status: 'fetch-fail', error: fr.error };
+        fr = await frP;
+        if (!fr || !fr.ok) return { status: 'fetch-fail', error: (fr && fr.error) || 'prefilter:' + (prefilterErr || '?') };
       }
       // 元数据 (ComfyUI workflow 等) 在 moMt chunk 里, 从原始字节提取 → 解码后写回还原图
       let metaChunks = null;
@@ -303,14 +317,14 @@
       const blob = await FMT.decodedToBlob(dec, metaChunks || []);
       return { status: 'decoded', blob, width: dec.width, height: dec.height, layout: dec.layout, hasMeta: !!(metaChunks && metaChunks.length) };
     })();
-    cache.set(origUrl, p);
+    cache.set(key, p);
     // 瞬时失败不落缓存 (含预筛阶段的失败) → 下轮可重试
     p.then((r) => {
       if (!r || r.status === 'fetch-fail' || r.status === 'error') {
-        cache.delete(origUrl);
+        cache.delete(key);
         prefilterCache.delete(origUrl);
       }
-    }).catch(() => { cache.delete(origUrl); prefilterCache.delete(origUrl); });
+    }).catch(() => { cache.delete(key); prefilterCache.delete(origUrl); });
     return p;
   }
 
@@ -473,7 +487,7 @@
    *   3. 全局并发上限 MAX_INFLIGHT, 超出的留到下一轮 (扫描每 1.2s 就跑)
    * 视窗判定用 getBoundingClientRect + innerHeight: 扫描本来就周期性跑,
    *   不需要再养一个 IntersectionObserver。 */
-  const MAX_INFLIGHT = 6;
+  const MAX_INFLIGHT = 8;
   let inflight = 0;
   /* 【2026-12 队列化】旧版一次扫描把候选铺满 inflight, 谁先完成都不会补位,
    *   必须等下一轮扫描 (2.4s) 才继续 → 图多时体感就是"解码很慢"。
@@ -526,8 +540,26 @@
       }
     } catch (e) { stamp('err', 'apply:' + e.message); }
   }
+  let lastScanAt = 0;
+  /** 重打标 (角标坐标) 有节流: 滚动/新图会连续踢很多次, 每次都全 DOM 重排就是白烧主线程 */
+  let retagTimer = 0, retagAt = 0;
+  function retagSoon() {
+    if (retagTimer) return;
+    const wait = Math.max(0, 250 - (Date.now() - retagAt));
+    retagTimer = setTimeout(() => { retagTimer = 0; retagAt = Date.now(); try { retagAll(); } catch (e) {} }, wait);
+  }
+  let scanTimer = 0;
   function scanImages() {
     if (!cfg.autoDecode) { stamp('scan', 'off'); return; }
+    /* 扫描节流: 队列已经是常驻补位, 频繁重扫只是重复算 rect/选择器。
+     * 被节流掉的那一次要补一个延后扫描 —— 否则刚好在这 150ms 里冒出来的新图
+     * 要等到下一轮 2.4s 轮询才被发现 (那就成"新图不解码"了)。 */
+    const since = Date.now() - lastScanAt;
+    if (since < 150) {
+      if (!scanTimer) scanTimer = setTimeout(() => { scanTimer = 0; try { scanImages(); } catch (e) {} }, 160 - since);
+      return;
+    }
+    lastScanAt = Date.now();
     /* 【2026-12 高效扫描】不再 querySelectorAll 全文档 (大频道 1.2s 一轮拖死主线程):
      * ① 只扫「消息媒体容器」里的 img (clickableWrapper/mediaArea/imageWrapper + 弹窗)
      * ② 视口 ±50% 余量之外直接不碰 (rect 只对容器算, 数量少一个量级)
@@ -2373,7 +2405,7 @@
       if (watchTimer) return;
       watchTimer = setTimeout(() => {
         watchTimer = 0;
-        try { scanImages(); retagAll(); badgeComposerPreviews(); } catch (e) {}
+        try { scanImages(); retagSoon(); badgeComposerPreviews(); } catch (e) {}
       }, 120);
     };
     try {
@@ -2408,7 +2440,7 @@
       window.addEventListener('scroll', kick, { passive: true, capture: true });
       document.addEventListener('load', (e) => { if (e.target && e.target.tagName === 'IMG') kick(); }, true);
       // 窗口缩放 / 侧边栏开合 → 图片重排, 标签坐标要重算
-      window.addEventListener('resize', () => { try { retagAll(); } catch (e) {} }, { passive: true });
+      window.addEventListener('resize', () => { retagSoon(); }, { passive: true });
     } catch (e) {}
   }
   /* ---------- 新 emoji 字体兜底 (安卓/GeckoView 专用) ----------

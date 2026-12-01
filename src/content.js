@@ -488,26 +488,63 @@
    * 视窗判定用 getBoundingClientRect + innerHeight: 扫描本来就周期性跑,
    *   不需要再养一个 IntersectionObserver。 */
   const MAX_INFLIGHT = 8;
+  const VIEW_BURST = 6;      // 视口内的图可以突破上限的额外额度 (当前页面必须优先出图)
   let inflight = 0;
   /* 【2026-12 队列化】旧版一次扫描把候选铺满 inflight, 谁先完成都不会补位,
    *   必须等下一轮扫描 (2.4s) 才继续 → 图多时体感就是"解码很慢"。
    *   改成常驻队列: 每一笔落地立刻补位, 扫描只是往队列里加活。 */
-  const decodeQueue = [];    // [{img, raw, orig, dist}]
+  const decodeQueue = [];    // [{img, raw, orig, dist, at}]
+  const DECODE_WATCHDOG_MS = 20000;
+
+  /* 【死锁修复】丢弃一个 job 时必须把它身上的 pending 标记清掉。
+   * 旧版只 continue 不清理 → 该 img 的 dataset.moeScan 永远停在 'pending',
+   * 而 scanImages 对「标记在 + src 没变」的图直接跳过 → 这张图【再也不会入队】,
+   * 表现正是「下面那张解好了, 上面那张一分钟都没解」(实锤)。 */
+  function dropJob(job) {
+    try {
+      if (job && job.img && job.img.dataset) {
+        if (job.img.dataset.moeScan === 'pending') {
+          delete job.img.dataset.moeScan;
+          delete job.img.dataset.moeScanSrc;
+        }
+      }
+    } catch (e) {}
+  }
   function pumpDecode() {
-    while (inflight < MAX_INFLIGHT && decodeQueue.length) {
-      const job = decodeQueue.shift();
-      if (!job.img || !job.img.isConnected) continue;   // 滚出DOM的活直接丢
+    while (decodeQueue.length) {
+      const job = decodeQueue[0];
+      if (!job.img || !job.img.isConnected) { decodeQueue.shift(); dropJob(job); continue; }
+      const view = job.dist <= 0;
+      if (inflight >= MAX_INFLIGHT + (view ? VIEW_BURST : 0)) break;
+      decodeQueue.shift();
       inflight++;
-      runDecode(job).finally(() => { inflight--; pumpDecode(); });
+      runWithWatchdog(job).finally(() => { inflight--; pumpDecode(); });
     }
+  }
+  /* 看门狗: 某个环节 (createImageBitmap / CompressionStream / 网络) 卡住不回,
+   *   这一段既不结束也不报错 → 并发槽位被永久占住, 后面的图全排队等死。
+   *   超时就把标记清掉放它重试, 槽位归还。 */
+  function runWithWatchdog(job) {
+    let timer = 0;
+    const guard = new Promise((res) => { timer = setTimeout(() => res('timeout'), DECODE_WATCHDOG_MS); });
+    return Promise.race([runDecode(job), guard]).then((v) => {
+      if (v === 'timeout') { stamp('last', 'watchdog'); dropJob(job); }
+    }).finally(() => { try { clearTimeout(timer); } catch (e) {} });
   }
   function queueDecode(img, raw, dist) {
     img.dataset.moeScan = 'pending';
     img.dataset.moeScanSrc = raw;
     const orig = DEV_ANY_IMAGE && !isAttachment(raw) ? raw : toOriginalUrl(raw);
-    decodeQueue.push({ img, raw, orig, dist: dist | 0 });
-    /* 新进队的一律按距离重排: 视口里的永远先跑 (滚回去时立刻出图) */
-    decodeQueue.sort((a, b) => a.dist - b.dist);
+    const job = { img, raw, orig, dist: dist | 0, at: Date.now() };
+    if (job.dist <= 0) {
+      /* 【视口插队】当前页面里的图直接放队首: 远处的历史图不能挡住眼前这张 */
+      let i = 0;
+      while (i < decodeQueue.length && decodeQueue[i].dist <= 0) i++;
+      decodeQueue.splice(i, 0, job);
+    } else {
+      decodeQueue.push(job);
+      decodeQueue.sort((a, b) => a.dist - b.dist);
+    }
     pumpDecode();
   }
   async function runDecode(job) {
@@ -522,6 +559,7 @@
     try {
       stamp('last', r.status + (r.error ? ':' + String(r.error).slice(0, 90) : ''));
       if (r.status === 'decoded' && r.blob) {
+        failCount.delete(attachKey(orig));
         applyDecoded(img, raw, r);
       } else if (r.status === 'resized') {
         img.dataset.moeScan = 'resized';
@@ -530,9 +568,17 @@
         img.dataset.moeScan = 'bad-salt';
         tagAvatar(img, 'bad-salt', false);
       } else if (r.status === 'fetch-fail') {
-        /* 瞬时失败: 清掉标记 → 下一轮重试 (不能一次失败就永不再试) */
-        delete img.dataset.moeScan;
-        delete img.dataset.moeScanSrc;
+        /* 【退避重试】一次失败就永不再试是旧 bug; 但每轮都硬撞也是白烧带宽 (签名过期的图会一直 403)。
+         * 连续失败按 2s→4s→8s… 最多 60s 退避, 成功即清零。 */
+        const k = attachKey(orig);
+        const f = failCount.get(k) || { n: 0 };
+        f.n++;
+        failCount.set(k, f);
+        const wait = Math.min(60000, 2000 * Math.pow(2, Math.min(5, f.n - 1)));
+        img.dataset.moeScan = 'retry';
+        setTimeout(() => {
+          try { if (img.dataset.moeScan === 'retry') { delete img.dataset.moeScan; delete img.dataset.moeScanSrc; } } catch (e) {}
+        }, wait);
       } else {
         img.dataset.moeScan = r.status || 'no';
         // 普通图: 在大图弹窗里就拉原图 (长图不再被降采样糊掉)
@@ -540,6 +586,7 @@
       }
     } catch (e) { stamp('err', 'apply:' + e.message); }
   }
+  const failCount = new Map();   // attachKey → {n}: 解码失败退避计数
   let lastScanAt = 0;
   /** 重打标 (角标坐标) 有节流: 滚动/新图会连续踢很多次, 每次都全 DOM 重排就是白烧主线程 */
   let retagTimer = 0, retagAt = 0;
@@ -1098,6 +1145,9 @@
       if (msg.action === 'cfg-updated') { syncCfg().then(() => sendResponse({ ok: true })); return true; }
       if (msg.action === 'moe-diag') {
         const out = { ver: DIAG_VER, scanStates: {}, tags: document.querySelectorAll('.moe-msg-tag').length };
+        /* 解码队列现场: q=排队中 inflight=正在跑 retry=退避中
+         * 「这张图为什么半天不出」有它就能一眼判断是排队、卡死还是抓取失败。 */
+        try { out.q = decodeQueue.length; out.inflight = inflight; out.retry = failCount.size; } catch (e) {}
         document.querySelectorAll('img[data-moe-scan]').forEach((i) => {
           const s = i.dataset.moeScan;
           out.scanStates[s] = (out.scanStates[s] || 0) + 1;

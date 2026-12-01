@@ -90,7 +90,10 @@
    * 【后台失败 → 直接 fetch 兜底】Firefox 的内容脚本带 host 权限时可绕 CORS
    *   直接跨域抓; Chrome 会被页面 CSP 拦, 那时回报两条路的错误便于诊断。 */
   function fetchDirect(url, range) {
-    const opt = { credentials: 'include', cache: 'no-store' };
+    /* 【credentials: 'omit'】附件 URL 是签名制 (ex/is/hm), 不需要 cookie。
+     * 带 include 的跨域 fetch 会被 CORS 拒绝 (ACAO:* 不允许 credentials),
+     * Firefox 报 TypeError: NetworkError —— 2026-12-01 实测根因之一。 */
+    const opt = { credentials: 'omit', cache: 'no-store' };
     if (range) opt.headers = { Range: 'bytes=' + range };
     return fetch(url, opt)
       .then(async (r) => {
@@ -109,12 +112,24 @@
   function fetchImg(url, range) {
     return new Promise((res) => {
       let done = false;
-      const finish = (r) => { if (!done) { done = true; clearTimeout(timer); res(r); } };
+      let bgTimer = null;
+      const finish = (r) => { if (!done) { done = true; clearTimeout(timer); if (bgTimer) clearTimeout(bgTimer); res(r); } };
       const timer = setTimeout(() => finish({ ok: false, error: 'timeout:12s' }), 12000);
       if (EXT) {
         let sent = false;
+        let bgReplied = false;
+        /* 【Firefox MV3 event page 死信】sendMessage 的 callback 在事件页
+         * 睡死/重启丢失时【永远不会触发】(不是 reject, 是无声消失) —— 旧代码
+         * 把 fetchDirect 兜底放在 callback 里, 兜底也跟着一起死, 图片永久
+         * pending (2026-12-01 实测 last=fetch-fail:timeout:12s 的根因)。
+         * 修: 后台 2.5s 没回音就【自己动手】直接 fetch, 谁先回来用谁。 */
+        bgTimer = setTimeout(() => {
+          if (bgReplied) return;
+          fetchDirect(url, range).then((d) => { if (d && d.ok) finish(d); });
+        }, 2500);
         try {
           chrome.runtime.sendMessage({ action: 'fetchImg', url, range }, (r) => {
+            bgReplied = true;
             const le = chrome.runtime.lastError;   // 必须先读, 否则控制台刷警告
             if (r && r.ok) { finish(r); return; }
             const bgErr = (r && r.error) || (le && le.message) || 'no-reply';

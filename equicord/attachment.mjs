@@ -1,5 +1,5 @@
 import core from './engine.mjs';
-import { decodeFile, maxBytes } from './media.mjs';
+import { decodeFile, previewBlob, maxBytes } from './media.mjs';
 
 // Only consider the original of an attachment the host gave this specific message.
 export function attachmentSource(a, channel) {
@@ -18,7 +18,7 @@ function readError(status) {
 }
 const policy = { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error' };
 // Normal PNGs cost a prefix, even if an origin ignores Range. Never buffer an unbounded body.
-export async function readCarrier(url, salt, signal, get = fetch) {
+export async function readCarrier(url, salt, signal, get = fetch, onMarker = null) {
     let response = await get(url, { ...policy, signal, headers: { Range: 'bytes=0-127' } });
     if (!response.ok || !response.body) throw readError(response.status);
     const partial = response.status === 206;
@@ -33,6 +33,7 @@ export async function readCarrier(url, salt, signal, get = fetch) {
         const prefix = new Uint8Array(Math.min(total, 128)); let pos = 0;
         for (const c of chunks) { const n = Math.min(c.length, prefix.length - pos); prefix.set(c.subarray(0, n), pos); pos += n; if (pos === prefix.length) break; }
         if (!core.pngMarkerPayload(prefix) || core.pngReadMarker(prefix, salt)?.saltOk === false) return null;
+        if (onMarker) { const marker = core.pngReadMarker(prefix, salt); if (marker) onMarker(marker); }
         if (partial) {
             await reader.cancel(); reader.releaseLock(); reader = null;
             response = await get(url, { ...policy, signal });
@@ -103,13 +104,36 @@ export function bindAttachment(mark, message, a, salt, onPaint) {
         if (stopped) return;
         if (img && state?.img === img && state.native === img.src) return;
         clear(); if (!img) return;
-        const s = { img, native: img.src, abort: new AbortController(), started: false, inside: false, entry: 0, tries: 0, object: null, undo: null };
+        const s = { img, native: img.src, abort: new AbortController(), started: false, inside: false, entry: 0, tries: 0, object: null, undo: null, precise: false };
         const live = () => state === s && img.isConnected && mark.isConnected && sameRow() && tileFor(row, url) === img && img.src === s.native;
         s.run = async () => {
             if (!live() || s.started || !s.inside) return;
             s.started = true; ++s.tries; const entry = s.entry;
+            // 两档: ① 本地缩略图预览解码 (屏幕上已在的那份字节, 零下载) 立刻上屏
+            //       ② 原图字节到了再换成逐像素精确版
+            function present(object, kind) {
+                if (s.object) URL.revokeObjectURL(s.object);
+                if (s.undo) { s.undo(); s.undo = null; }
+                s.object = object; s.undo = paint(img, object); onPaint(object, kind);
+            }
+            const preview = (marker) => {
+                if (!marker || !marker.saltOk || !(marker.w > 0) || !(marker.h > 0)) return;
+                Promise.resolve().then(async () => {
+                    if (!live() || s.abort.signal.aborted) return;
+                    const thumb = img.currentSrc || img.src;
+                    if (!thumb || !/^(https?:|blob:|data:)/i.test(thumb)) return;
+                    const res = await fetch(thumb, { ...policy, signal: s.abort.signal });
+                    if (!res.ok || !live()) return;
+                    const bytes = await res.blob();
+                    const pv = await previewBlob(bytes, { w: marker.w, h: marker.h, salt });
+                    if (!pv || !live() || s.precise) return;
+                    const object = URL.createObjectURL(pv.blob);
+                    if (!live() || s.precise) { URL.revokeObjectURL(object); return; }
+                    present(object, 'preview');
+                }).catch(() => {});   // 预览档失败不影响精确档
+            };
             let blob;
-            try { blob = await readCarrier(url.href, salt, s.abort.signal); }
+            try { blob = await readCarrier(url.href, salt, s.abort.signal, fetch, preview); }
             catch (e) {
                 if (live() && !s.abort.signal.aborted && s.tries < 3 && (e?.retryable || e instanceof TypeError)) {
                     s.started = false;
@@ -119,8 +143,11 @@ export function bindAttachment(mark, message, a, salt, onPaint) {
             }
             if (!blob || !live()) return;
             const out = await decodeFile(blob, salt); if (!live()) return;
-            const preview = new Image(); s.object = URL.createObjectURL(out); preview.src = s.object; await preview.decode();
-            if (live()) { s.undo = paint(img, s.object); onPaint(s.object); }
+            const image = new Image(); const object = URL.createObjectURL(out); image.src = object;
+            try { await image.decode(); } catch (e) { URL.revokeObjectURL(object); throw e; }
+            if (!live()) { URL.revokeObjectURL(object); return; }
+            s.precise = true;
+            present(object, 'full');
         };
         state = s; io.observe(img);
     }

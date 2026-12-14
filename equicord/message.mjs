@@ -18,13 +18,14 @@ export function bindMessage(marker, message, salt) {
         label.style.top = `${v?.height ? v.bottom - r.top + 2 : 2}px`;
     }
     const links = new Map();
+    const previews = new Map();
     function render() {
-        if (!links.size) { label.remove(); return; }
+        if (!links.size && !previews.size) { label.remove(); return; }
         if (!label.isConnected) {
             if (getComputedStyle(row).position === 'static') { row.style.position = 'relative'; positioned = true; }
             row.append(label);
         }
-        label.replaceChildren(document.createTextNode('已解码'));
+        label.replaceChildren(document.createTextNode(links.size ? '已解码' : '解码中'));
         for (const a of entries) if (links.has(a.id)) {
             const link = document.createElement('a'); link.href = links.get(a.id); link.download = a.filename.replace(/\.png$/i, '') + '-decoded.png'; link.textContent = links.size === 1 ? '下载' : `下载 ${entries.indexOf(a) + 1}`;
             link.setAttribute('aria-label',`下载已解码的 ${a.filename}`); link.onclick = e => e.stopPropagation(); label.append(link);
@@ -32,6 +33,11 @@ export function bindMessage(marker, message, salt) {
         place();
     }
     const resize = new ResizeObserver(place); resize.observe(row);
-    const offs = entries.map(a => bindAttachment(marker, message, a, salt, object => { if (object) links.set(a.id, object); else links.delete(a.id); render(); }));
+    const offs = entries.map(a => bindAttachment(marker, message, a, salt, (object, kind) => {
+        if (!object) { links.delete(a.id); previews.delete(a.id); }
+        else if (kind === 'preview') { previews.set(a.id, object); }
+        else { previews.delete(a.id); links.set(a.id, object); }
+        render();
+    }));
     return () => { for (const off of offs) off(); resize.disconnect(); label.remove(); if (positioned && row.style.position === 'relative') row.style.position = oldPos; };
 }

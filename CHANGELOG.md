@@ -1002,3 +1002,8 @@ sha256 逐字节相同），所以上面 Chrome 段的四个修复在 Edge 上�
 
 ## 3.9.5
 - S=1 档（云端 avif / 预筛白捡整图）走置换双射快路径：2048² 374ms → 27ms，并去掉这档多余的降噪（MAE 0.52 → 0.00）。
+
+## 3.9.6
+- Equicord 补齐两档流程：拿到 `moEg` 标记后先用屏幕上那份本地缩略图做 `decodePreview` 预览解码，立刻上屏、角标「解码中」（不出下载钮）；原图字节到货后再换成逐像素精确版，角标「已解码」+下载。预览档只发一次本地缩略图请求（命中浏览器缓存），失败静默不影响精确档。
+- `equicord/file-media.js` 新增 `previewBlob(blob, {w,h,salt})`，`media.mjs` 导出；`attachment.mjs` 的 `readCarrier` 增加可选 `onMarker` 回调（第 5 参，不改变现有调用）。
+- 五端同源重打：chrome / edge / firefox / userscript / equicord。

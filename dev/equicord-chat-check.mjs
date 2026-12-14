@@ -31,8 +31,12 @@ export async function checkChat(file, carrier, ok) {
         scroll.scrollTop=0;await pause(180);scroll.scrollTop=scroll.scrollHeight;await wait(()=>log.includes('full'));
         ok(log.join(',')==='503,range,full','chat:503-reentry-retries-once');
         const before=img.getBoundingClientRect(),y=next.getBoundingClientRect().top;
-        ok(img.src===local && !row.querySelector('[data-moe-decoded]') && !img.style.backgroundImage,'chat:no-premature-badge');release();
-        await wait(()=>row.querySelector('[data-moe-decoded]'));const label=row.querySelector('[data-moe-decoded]');
+        // 第一档: 拿到 moEg 标记后立刻用屏幕上的本地字节做预览解码上屏 (不等原图全量下来)
+        await wait(()=>img.style.backgroundImage.includes('blob:'));
+        {const p=row.querySelector('[data-moe-decoded]');ok(p?.textContent==='解码中'&&!p.querySelector('a'),'chat:preview-before-full');}
+        ok(img.src===local && img.style.objectPosition.includes('-100000px'),'chat:no-premature-badge');
+        release();
+        await wait(()=>row.querySelector('[data-moe-decoded]')?.textContent==='已解码下载');const label=row.querySelector('[data-moe-decoded]');
         ok(label.textContent==='已解码下载' && img.style.backgroundImage.includes('blob:') && img.style.objectPosition.includes('-100000px'),'chat:image-and-badge');
         const after=img.getBoundingClientRect();ok(['top','left','width','height'].every(k=>before[k]===after[k]) && y===next.getBoundingClientRect().top,'chat:zero-layout-delta');
         const shot=await oldFetch('/paint',{method:'POST',body:JSON.stringify({x:Math.floor(after.x),y:Math.floor(after.y),width:Math.round(after.width),height:Math.round(after.height)})});

@@ -18,7 +18,7 @@ const settle = async () => { for (let i = 0; i < 10; i++) await tick(50); };
 const PNG = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52,
   0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0, 0, 0);
 
-function fixture(code, { encodeThrows = false, alreadyMoe = false, slowEncode = false } = {}) {
+function fixture(code, { encodeThrows = false, alreadyMoe = false, slowEncode = false, ckUpload = 'ck' } = {}) {
   const docListeners = {}, sends = [], pending = [];
   let encodeCalls = 0, aborted = 0;
   class Xhr extends EventTarget {
@@ -33,7 +33,7 @@ function fixture(code, { encodeThrows = false, alreadyMoe = false, slowEncode = 
   const win = {
     XMLHttpRequest: Xhr, addEventListener(k, cb) { (winListeners[k] ||= []).push(cb); }, postMessage() {},
     __MoeGuardCore: {
-      contentKey: () => 'ck', perceptualTag: () => 'tag', tagMatches: () => false,
+      contentKey: () => ckUpload, perceptualTag: () => 'tag', tagMatches: () => false,
       detectMeta: () => alreadyMoe,
       encodeImage: async () => {
         encodeCalls++;
@@ -68,6 +68,10 @@ function fixture(code, { encodeThrows = false, alreadyMoe = false, slowEncode = 
     /* 模拟 content.js 自动审查结论 (没有 manualFlip) */
     decide(ck, obf) {
       for (const cb of winListeners.message || []) cb({ data: { __moe: 1, decisions: [{ fp: 'tag', ck, obfuscate: obf, manual: false, at: Date.now() }], manualFlip: null } });
+    },
+    /* 模拟配置下发 (改盐/tile/maxDim) */
+    cfg(c) {
+      for (const cb of winListeners.message || []) cb({ data: { __moe: 1, cfg: c } });
     },
     get sends() { return sends; }, get encodeCalls() { return encodeCalls; }, get aborted() { return aborted; },
     editor,
@@ -202,6 +206,62 @@ for (const [name, code] of Object.entries(variants)) {
     assert.equal(put.length, 1);
     assert.notEqual(put[0].body.byteLength, PNG.length, '发出的是预编码好的混淆字节');
     assert.ok(f.log.some(e => e.ev === 'pre-encode'), '有 pre-encode 记录');
+  });
+
+  test(name + ': 预编码进行中按 Enter → 只编一次, 走预编码快路径', async () => {
+    const f = fixture(code, { slowEncode: true });
+    f.upload();
+    await tick(20);
+    f.decide('ck', true);
+    await tick(10);
+    f.press();
+    await settle();
+    assert.equal(f.encodeCalls, 1, '只编码一次 (不再并发重编第二遍)');
+    const rel = f.log.filter((e) => e.ev === 'release');
+    assert.equal(rel.length, 1, '放行一次');
+    assert.equal(rel[0].pre, true, '走预编码快路径');
+    assert.equal(f.sends.filter((s) => s.method === 'PUT').length, 1);
+  });
+
+  test(name + ': 放行等编码期间改判 → 发出改判后的原图', async () => {
+    const f = fixture(code, { slowEncode: true });
+    f.upload();
+    await tick(20);
+    f.decide('ck', true);
+    await tick(10);
+    f.press();
+    await tick(10);
+    f.flip('ck', false);          // 放行途中 (state=releasing) 改判原图
+    await settle();
+    const put = f.sends.filter((s) => s.method === 'PUT');
+    assert.equal(put.length, 1, '一笔 PUT');
+    assert.equal(put[0].body.byteLength, PNG.length, '按改判后的结论发原图');
+  });
+
+  test(name + ': 挂起期间改盐 → 旧预编码作废重编', async () => {
+    const f = fixture(code, { slowEncode: false });
+    f.upload();
+    await tick(20);
+    f.decide('ck', true);
+    await tick(120);
+    const before = f.encodeCalls;
+    f.cfg({ salt: 'NEW' });
+    await tick(200);
+    assert.equal(f.encodeCalls, 1 + before, '改盐后重编一次');
+  });
+
+  test(name + ': 自动结论 ck 是预览字节、与上传字节对不上 → 靠指纹匹配仍预编码', async () => {
+    const f = fixture(code, { slowEncode: true, ckUpload: 'ck-upload' });
+    f.upload();
+    await tick(20);
+    f.decide('ck-preview', true);
+    await tick(300);
+    assert.equal(f.encodeCalls, 1, '自动结论到达就预编码 (fp 匹配)');
+    f.press();
+    await settle();
+    const put = f.sends.filter((s) => s.method === 'PUT');
+    assert.equal(put.length, 1);
+    assert.notEqual(put[0].body.byteLength, PNG.length, '发出的是预编好的混淆字节');
   });
 
   test(name + ': 登记期取消（abort 先于编码完成）→ 不上传', async () => {

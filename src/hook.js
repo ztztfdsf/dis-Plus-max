@@ -210,6 +210,7 @@
    * 45s TTL 兜底放行, 绝不无限悬空。 */
   let DECISION_WAIT_MS = 3000;
   const held = [];                       // [{id, xhr, url, hdrs, u8, mime, fp, sendArgs, state}]
+  const releasing = new Set();           // 正在放行的项 (state='releasing'): 不在 held 里但翻转仍要能找到它
   let heldSeq = 0;
   /* 【同步占位登记】拖入太快+发送太快时: XHR send 返回 undefined(挂起) 与
    * 字节登记进 held 之间有一段异步窗口 (bodyToU8 / 图片嗅探 / 指纹都是 await)。
@@ -256,9 +257,12 @@
       for (const d of decisions) if (d.ck && d.ck === item.ck) return d;
     }
     if (item.fp) {
-      for (const d of decisions) if (!d.ck && d.fp && d.fp === item.fp) return d;
+      /* P1: Discord 上传前重压 webp → 上传字节的 ck 永远对不上预览的 ck, 而内容脚本
+       * 的自动结论【全部带 ck】。旧版这里要求 !d.ck, 等于让自动结论永远匹配不到。
+       * 严格相等 (~320bit) 足够安全, 容差仍然只信手动。 */
+      for (const d of decisions) if (d.fp && d.fp === item.fp) return d;
       for (const d of decisions) {
-        if (!d.ck && d.fp && d.manual && Core.tagMatches && Core.tagMatches(item.fp, d.fp)) return d;
+        if (d.fp && d.manual && Core.tagMatches && Core.tagMatches(item.fp, d.fp)) return d;
       }
     }
     return null;
@@ -274,12 +278,18 @@
     if (item.fp) return item.fp;
     const known = fpFromDecisions(item.ck);
     if (known) { item.fp = known; return known; }
-    try {
-      const img = item.imgData || await FMT.blobToImageData(new Blob([item.u8], { type: item.mime }));
-      item.imgData = img;
-      item.fp = Core.perceptualTag(img);
-    } catch (e) {}
-    return item.fp;
+    /* P3: 同一个 item 只解一次 —— 旧版无 in-flight 去重, 多个 preencode/翻转并发时
+     * 会各自整图解码一遍 (单张 16MB 像素 × N) */
+    if (item.fpPromise) return item.fpPromise;
+    item.fpPromise = (async () => {
+      try {
+        const img = item.imgData || await FMT.blobToImageData(new Blob([item.u8], { type: item.mime }));
+        item.imgData = img;
+        item.fp = Core.perceptualTag(img);
+      } catch (e) {}
+      return item.fp;
+    })();
+    return item.fpPromise;
   }
   async function resolveDecision(item) {
     let d = decisionFor(item);
@@ -287,7 +297,8 @@
     if (!item.fp) {
       const known = fpFromDecisions(item.ck);
       if (known) { item.fp = known; d = decisionFor(item); }
-      else if (decisions.some((x) => !x.ck && x.fp)) { await ensureFp(item); d = decisionFor(item); }
+      /* P1: 只要有任何带指纹的结论就允许懒算 —— 不再要求 !x.ck (真实链路里 ck 必然不匹配) */
+      if (!d && decisions.some((x) => x.fp)) { await ensureFp(item); d = decisionFor(item); }
     }
     return d;
   }
@@ -298,11 +309,17 @@
    * 超时没结论 → 现场审查先编一版占位。
    * 放行统一走 send-intent (Enter/按钮/POST) 与 45s TTL。 */
   function preencode(item) {
-    if (item.state !== 'held') return;
+    /* releasing 也允许: 放行途中（等编码/等结论）用户改判 → applyFlip 需要能重编, releaseOne 会 await 新 prePromise */
+    if (item.state !== 'held' && item.state !== 'releasing') return;
     /* 【代号防串】翻转会立刻重编, 但上一份编码还在飞 —— 它跑完必须作废,
      * 否则会把旧结论写回 preBody, 发出主人已经否掉的图 (旧版真 bug)。 */
     const gen = item.gen = (item.gen || 0) + 1;
     item.encoding = true;
+    item.preBody = null; item.preAct = null; item.preDone = false;   // FIX1 旧编码立即作废 (releaseOne 会 await 新 prePromise)
+    /* P5: 目标结论【同步】登记 —— 否则 awaiting ensureFp/解码期间 preTarget 还是旧值,
+     * 每次 decisions 同步都会重开一轮 preencode (gen 递增 + 重复解码) */
+    const knownSync = decisionFor(item);
+    item.preTarget = knownSync ? !!knownSync.obfuscate : null;
     item.prePromise = (async () => {
       try {
         const d = await resolveDecision(item);
@@ -310,6 +327,7 @@
           ? { obfuscate: !!d.obfuscate, score: d.score == null ? null : d.score, source: 'pre:' + (d.manual ? 'manual' : 'auto') }
           : null;
         if (act) {
+          item.preTarget = !!act.obfuscate;   // FIX3 记录正在编的目标结论
           await encodeInto(item, act, gen);
           if (gen === item.gen) { item.encoded = true; rec({ ev: 'pre-encode', id: item.id, as: act.obfuscate ? '混淆图' : '原图', source: act.source }); }
         }
@@ -370,12 +388,14 @@
     if (idx >= 0) held.splice(idx, 1);
     if (item.state !== 'held') { rec({ ev: 'release-skip', id: item.id, state: item.state, trigger }); return; }
     item.state = 'releasing';
+    releasing.add(item);
 
     /* 登记超时的占位项: 拿不到字节无从评分/混淆 → 原样放行 (失败必须外显) */
     if (!item.u8) {
       rec({ ev: 'release-empty', id: item.id, trigger, url: String(item.url || '').slice(0, 90) });
       log({ ev: 'upload-pass', why: 'register-timeout-no-bytes' });
       item.state = 'sent';
+      releasing.delete(item);
       try { origSend.call(item.xhr, item.sendBody); } catch (e2) {}
       return;
     }
@@ -384,7 +404,7 @@
      * 旧逻辑会在 legacy 路径【整条重编一遍】→ 主线程双份重活, 发送明显变慢。
      * 修: 等正在飞的那一份跑完, 直接用它的产物。 */
     /* 翻转随时可能插进来换掉 prePromise → 等到真的有一份可用结论为止 (最多 4 轮) */
-    for (let i = 0; i < 4 && !item.preAct && item.prePromise && item.state === 'held'; i++) {
+    for (let i = 0; i < 4 && !item.preAct && item.prePromise && item.state === 'releasing'; i++) {
       const p = item.prePromise;
       try { await p; } catch (e) {}
       if (item.prePromise === p) break;
@@ -394,10 +414,12 @@
       /* 放行前终检 (aborted) 同样适用 */
       if (item.state === 'aborted' || (item.xhr && item.xhr.__moeAbort)) {
         item.state = 'aborted';
+        releasing.delete(item);
         rec({ ev: 'release-abort', id: item.id, trigger });
         return;
       }
       item.state = 'sent';
+      releasing.delete(item);
       rec({ ev: 'release', id: item.id, trigger, as: body0 ? '混淆图' : '原图', why: act0.source, bytes: body0 ? body0.byteLength : item.u8.length, pre: true });
       log({ ev: 'upload-replaced', obf: !!body0, as: body0 ? '混淆图' : '原图',
             kb: ((body0 ? body0.byteLength : item.u8.length) / 1024).toFixed(0) + 'KB',
@@ -469,10 +491,12 @@
      * (放在 state='sent' 之前, 否则会被覆盖成 sent) */
     if (item.state === 'aborted' || (item.xhr && item.xhr.__moeAbort)) {
       item.state = 'aborted';
+      releasing.delete(item);
       rec({ ev: 'release-abort', id: item.id, trigger });
       return;
     }
     item.state = 'sent';
+    releasing.delete(item);
     rec({ ev: 'release', id: item.id, trigger, as: label, why, bytes: body ? body.byteLength : item.u8.length });
     /* 【obf 必须带上】不然隔离世界不知道这笔到底换没换,
      * 会把原图直通也报成「已混淆上传 · 原图」(主人抓到的矛盾文案)。 */
@@ -707,7 +731,10 @@
           placeholder.mime = realMime;
           placeholder.fp = fp;
           placeholder.ck = ck;
-          if (placeholder.state === 'aborted') return;   // 登记期被 abort
+          /* P4: 登记期只允许 registering → held。旧版只挡 aborted, 一旦占位已被
+           * awaitRegistrations 超时判成 held 并被 release-empty 放行 (state=sent),
+           * 迟到的字节会把 state 改回 held → 复活成一笔不在 held 里的幽灵项 */
+          if (placeholder.state !== 'registering') return;
           placeholder.state = 'held';
           settleReg(placeholder);
           rec({ ev: 'hold', id: placeholder.id, fp: fpShort(fp), ck: ck.slice(0, 12), bytes: u8.length, mime: realMime, heldTotal: held.length });
@@ -719,17 +746,23 @@
           setTimeout(() => {
             if (placeholder.state === 'held' && !placeholder.preDone && !placeholder.encoding) {
               /* 没结论 → 现场审查一版编好, 占位等发送 */
-              (async () => {
+              const g = placeholder.gen = (placeholder.gen || 0) + 1;      // FIX2 与 preencode 同一套代号纪律
+              placeholder.encoding = true;
+              placeholder.preTarget = null;                              // FIX3 结论未定 → 允许后续 decisions 抢占
+              /* P2: 挂到 prePromise 上, 让 releaseOne 等它而不是再解一次+再编一次 */
+              placeholder.prePromise = (async () => {
                 try {
                   const Review = window.__MoeGuardReview;
                   const img = placeholder.imgData || await FMT.blobToImageData(new Blob([placeholder.u8], { type: placeholder.mime }));
+                  placeholder.imgData = img;                              // FIX2b 别再解第二次
                   const act = Review
                     ? await Review.resolveAction(img, placeholder.ck ? [] : decisions, cfg, { tag: Core.perceptualTag, tagMatches: Core.tagMatches, remoteFn: remoteScore })
                         .catch(() => ({ obfuscate: true, score: 1, source: 'fallback' }))
                     : { obfuscate: true, score: 1, source: 'no-review' };
-                  await encodeInto(placeholder, act, placeholder.gen || 0);
-                  if (placeholder.preDone) rec({ ev: 'pre-encode', id: placeholder.id, as: act.obfuscate ? '混淆图' : '原图', source: 'timeout:' + act.source });
+                  await encodeInto(placeholder, act, g);
+                  if (g === placeholder.gen && placeholder.preDone) rec({ ev: 'pre-encode', id: placeholder.id, as: act.obfuscate ? '混淆图' : '原图', source: 'timeout:' + act.source });
                 } catch (e) { rec({ ev: 'pre-encode-err', id: placeholder.id, err: String(e && e.message || e) }); }
+                finally { if (g === placeholder.gen) placeholder.encoding = false; }
               })();
             }
           }, DECISION_WAIT_MS);
@@ -805,14 +838,16 @@
   /** 手动翻转命中这笔挂起上传 → 作废旧结论并按其重编 (纯本地) */
   function applyFlip(h, flip) {
     const hit = () => {
-      if (h.state !== 'held') return;
+      if (h.state !== 'held' && h.state !== 'releasing') return;
       h.preBody = null; h.preAct = null; h.preDone = false;   // 旧编码作废
+      const dd = decisionFor(h);
+      h.preTarget = dd ? !!dd.obfuscate : null;              // FIX5 同步登记目标, 避开本轮通用循环重复触发
       preencode(h);          // 期间还在飞的旧编码由 gen 代号作废, 不会写回
     };
     if (flip.ck && h.ck === flip.ck) { rec({ ev: 'flip-reencode', id: h.id }); hit(); return; }
     if (!flip.ck && flip.fp) {
       ensureFp(h).then((fp) => {
-        if (h.state === 'held' && fp && Core.tagMatches && Core.tagMatches(fp, flip.fp)) {
+        if ((h.state === 'held' || h.state === 'releasing') && fp && Core.tagMatches && Core.tagMatches(fp, flip.fp)) {
           rec({ ev: 'flip-reencode', id: h.id }); hit();
         }
       });
@@ -875,8 +910,8 @@
          * 翻多少次都行: 每次重编都是纯本地, 发出去的一定是最后一次的结论。 */
         const flip = e.data.manualFlip;
         if (flip && (flip.ck || flip.fp)) {
-          for (const h of held) {
-            if (h.state !== 'held') continue;
+          for (const h of new Set([...held, ...releasing])) {
+            if (h.state !== 'held' && h.state !== 'releasing') continue;
             applyFlip(h, flip);
           }
         }
@@ -884,10 +919,15 @@
          * 没人启动预编码 → 3s 内按 Enter 只能现场审查+编码 (发送卡 ~0.8s) 或等超时。
          * 现在结论一落地就开编 (按发送零等待), 结论与已编内容不一致时也重编。 */
         for (const h of held) {
-          if (h.state !== 'held' || h.encoding) continue;
+          if (h.state !== 'held') continue;
           const d = decisionFor(h);
-          if (d) { if (!h.preDone || (h.preAct && !!h.preAct.obfuscate !== !!d.obfuscate)) preencode(h); }
-          else if (!h.preDone && !h.fp && decisions.some((x) => !x.ck && x.fp)) preencode(h);   // 指纹匹配路径: 让 preencode 懒算 fp 再比
+          if (d) {
+            const want = !!d.obfuscate;
+            if (h.preTarget !== want || (!h.encoding && !h.preDone)) preencode(h);   // FIX3 目标变了 (含超时审查版) 立刻抢占
+          }
+          /* 真实链路里上传字节的 ck 永远对不上预览 ck (Discord 重压 webp) → 结论只能靠 fp 匹配。
+           * 只要悬着待编的项还没有 fp、队列里又有带 fp 的结论, 就让 preencode 懒算一次 fp 再比。 */
+          else if (!h.preDone && !h.encoding && !h.fp && decisions.some((x) => x.fp)) preencode(h);
         }
         rec({
           ev: 'decisions-sync', was: prev, now: decisions.length,
@@ -898,10 +938,20 @@
       }
       if (e.data && e.data.__moe === 1 && e.data.cfg && !e.data.ev) {
         const c = e.data.cfg;
+        const oldSig = cfgSig();
         if (typeof c.enabled !== 'undefined') cfg.enabled = !!c.enabled;
         if (typeof c.tile !== 'undefined') cfg.tile = +c.tile || 0;
         if (typeof c.salt !== 'undefined') cfg.salt = String(c.salt || '');
         if (typeof c.maxDim !== 'undefined') cfg.maxDim = +c.maxDim || 0;
+        /* 盐/tile/maxDim 变了 → 已预编码的体必须作废重编（否则会拿旧盐的图发出去） */
+        if (cfgSig() !== oldSig) {
+          for (const h of held) {
+            if (h.state !== 'held' && h.state !== 'releasing') continue;
+            h.preBody = null; h.preAct = null; h.preDone = false;
+            h.imgData = null;
+            preencode(h);
+          }
+        }
         if (typeof c.skipAnimated !== 'undefined') cfg.skipAnimated = !!c.skipAnimated;
         if (typeof c.nsfwOnly !== 'undefined') cfg.nsfwOnly = !!c.nsfwOnly;
         if (typeof c.nsfwThreshold !== 'undefined') cfg.nsfwThreshold = +c.nsfwThreshold || 0.7;

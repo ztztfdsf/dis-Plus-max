@@ -568,6 +568,34 @@ test('快速 PNG 编码器: 产物合法 + 往返无损 + 可叠加标记块', a
   assertPixelEqual(decodeImage(pngDecode(Buffer.from(u8)), { salt: 'fp' }), orig, '带标记块往返');
 });
 
+/* ---------- PNG 体积优化: RGB 色彩类型(丢 alpha) + 自适应行滤波 + 填充格灰值 ---------- */
+test('PNG 体积优化: 不透明图写 colorType 2 (RGB), 有透明像素保留 colorType 6 (RGBA)', async () => {
+  if (typeof CompressionStream === 'undefined') { console.log('       (无 CompressionStream, 跳过)'); return; }
+  const opaque = makeData(160, 120, 'opaque');
+  const encO = encodeImage(opaque, { salt: 'ct' });
+  const fastO = await core.encodePngFast(encO);
+  assert.strictEqual(fastO[25], 2, '不透明图 color type 必须是 2 (RGB)');
+  assertPixelEqual(decodeImage(pngDecode(Buffer.from(fastO)), { salt: 'ct' }), opaque, 'RGB 往返无损');
+
+  const alpha = makeData(160, 120, 'alpha');
+  alpha.data[3] = 128;                         // 一个半透明像素
+  const encA = encodeImage(alpha, { salt: 'ct' });
+  const fastA = await core.encodePngFast(encA);
+  assert.strictEqual(fastA[25], 6, '带透明像素必须保留 6 (RGBA), 不得丢 alpha');
+  assertPixelEqual(decodeImage(pngDecode(Buffer.from(fastA)), { salt: 'ct' }), alpha, 'RGBA 往返无损');
+});
+
+test('PNG 体积优化: 非 tile 整数倍尺寸 (填充格平均色) 往返逐像素无损', async () => {
+  if (typeof CompressionStream === 'undefined') { console.log('       (无 CompressionStream, 跳过)'); return; }
+  for (const [w, h, salt] of [[100, 70, ''], [257, 129, 'odd'], [256, 256, 'fit']]) {
+    const orig = makeData(w, h, 'pad' + w + h);
+    const enc = encodeImage(orig, { salt });
+    const fast = await core.encodePngFast(enc);
+    const parsed = pngDecode(Buffer.from(fast));
+    assertPixelEqual(decodeImage(parsed, { salt }), orig, '填充格灰值下往返 ' + w + 'x' + h);
+  }
+});
+
 /* ---------- 跳 realm 回归 (Firefox 隔离世界) ----------
  * Firefox 152 实测: 隔离世界把本 realm 的 TypedArray 交给页面 realm 的
  * CompressionStream writer 时, 参数转换直接拒收:

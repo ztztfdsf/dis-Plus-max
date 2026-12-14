@@ -20,6 +20,7 @@ function load() {
   chrome.storage.sync.get(null, (v) => {
     $('t-enabled').checked = v.enabled !== false;
     $('t-autoDecode').checked = v.autoDecode !== false;
+    $('t-previewDecode').checked = v.previewDecode !== false;
     $('t-badge').checked = v.badge !== false;
     /* 【默认开】与其他开关一致用 !== false 而不是 === true:
      * === true 的语义是“没存过就算关”, 新装的人看到的就是未勾选。 */
@@ -31,6 +32,7 @@ function save() {
   chrome.storage.sync.set({
     enabled: $('t-enabled').checked,
     autoDecode: $('t-autoDecode').checked,
+    previewDecode: $('t-previewDecode').checked,
     badge: $('t-badge').checked,
     nsfwOnly: $('t-nsfwOnly').checked,
   });
@@ -45,6 +47,7 @@ function save() {
 
 $('t-enabled').addEventListener('change', save);
 $('t-autoDecode').addEventListener('change', save);
+$('t-previewDecode').addEventListener('change', save);
 $('t-badge').addEventListener('change', save);
 $('t-nsfwOnly').addEventListener('change', save);
 

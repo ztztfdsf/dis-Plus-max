@@ -1,7 +1,7 @@
 /* MoeGuard 选项页逻辑 */
 'use strict';
 const DEFAULTS = {
-  enabled: true, autoDecode: true, badge: true, tile: 0, salt: '', maxDim: 0, skipAnimated: true,
+  enabled: true, autoDecode: true, previewDecode: true, previewDenoise: true, badge: true, tile: 0, salt: '', maxDim: 0, skipAnimated: true,
   nsfwOnly: true, nsfwThreshold: 0.7, reviewMode: 'local', apiProvider: 'generic', apiUrl: '', apiUser: '', apiKey: '',
 };
 
@@ -11,6 +11,8 @@ function load() {
   chrome.storage.sync.get(DEFAULTS, (v) => {
     $('cfg-enabled').checked = !!v.enabled;
     $('cfg-autoDecode').checked = !!v.autoDecode;
+    $('cfg-previewDecode').checked = v.previewDecode !== false;
+    $('cfg-previewDenoise').checked = v.previewDenoise !== false;
     $('cfg-badge').checked = !!v.badge;
     $('cfg-tile').value = String(v.tile || 0);
     $('cfg-salt').value = v.salt || '';
@@ -30,6 +32,8 @@ function readForm() {
   return {
     enabled: $('cfg-enabled').checked,
     autoDecode: $('cfg-autoDecode').checked,
+    previewDecode: $('cfg-previewDecode').checked,
+    previewDenoise: $('cfg-previewDenoise').checked,
     badge: $('cfg-badge').checked,
     tile: parseInt($('cfg-tile').value, 10) || 0,   // 0 = 自适应
     salt: ($('cfg-salt').value || '').trim().slice(0, 48),

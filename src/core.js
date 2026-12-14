@@ -974,10 +974,154 @@ function probeMagic(data, ew, eh) {
          pxv(data, x0 + 1, my, ew, 0) === 3;
 }
 
+
+/* ══════════════════════════════════════════════════════════════════
+ * 缩略图预览解码 —— 编码格式一个字不改, 只改「拿哪份像素去解」
+ * ══════════════════════════════════════════════════════════════════
+ * 【为什么缩略图也能解出东西】
+ *   v3 的块内变换是「沿希尔伯特曲线整体平移」。曲线天生保持空间局部性:
+ *   被打乱的 tile 里, 空间相邻的一小块 ≈ 曲线上相邻的一小段 ≈ 原图上空间
+ *   相邻的一小块。所以把缩略图放大回编码尺寸再做逆置换, 出来的不是噪点,
+ *   而是【原图被低通滤波后的样子】—— 糊, 但构型、明暗、主体都在。
+ *
+ *   代价要说明白: 缩略图已经把 s² 个源像素平均成一个, 这份信息丢了就回不来。
+ *   所以这一层只能当【秒出的预览】, 逐像素精确版仍要等原图下载。
+ *
+ * 【参数从哪来】128 字节预筛已经拿到 moEg 里的 w/h/salt-tail —— 够算洗牌种子。
+ *   T 用 v3TileSize(w,h) 猜, 再用「缩略图长宽比 ≈ encW:encH」验一次;
+ *   对不上就退到其它 2 幂候选里挑误差最小的。
+ * ══════════════════════════════════════════════════════════════════ */
+function decodePreview(img, opts) {
+  opts = opts || {};
+  const salt = opts.salt || '';
+  const w = opts.w | 0, h = opts.h | 0, tw = img.width | 0, th = img.height | 0;
+  if (!(w > 0 && h > 0 && tw > 8 && th > 8) || !img.data) return { ok: false, reason: 'bad-input' };
+  const F = V3_FRAME;
+  const ratio = tw / th;
+  const cands = [];
+  if (opts.tile) cands.push(opts.tile);
+  cands.push(v3TileSize(w, h));
+  for (let T = 64; T <= V3_CAP_TILE; T *= 2) if (cands.indexOf(T) < 0) cands.push(T);
+  let fit = null;
+  for (const c of cands) {
+    const T = Math.min(c, V3_CAP_TILE);
+    if (T < 2 || (T & (T - 1)) !== 0) continue;
+    const cols = Math.ceil(w / T), rows = Math.ceil(h / T);
+    const encW = cols * T + 2 * F, encH = rows * T + 2 * F;
+    const err = Math.abs(encW / encH - ratio) / ratio;
+    if (!fit || err < fit.err) fit = { T, cols, rows, encW, encH, err };
+  }
+  /* 比例对不上 6% 以上 → 这张缩略图不是这个格式/被裁过, 别硬解出一团糊 */
+  if (!fit || fit.err > 0.06) return { ok: false, reason: 'no-fit', err: fit ? +fit.err.toFixed(4) : null };
+
+  const { T, cols, rows, encW, encH } = fit;
+  const T2 = T * T;
+  const order = hilbertOrder(T);
+  const sOff = Math.round(T2 * V3_SHIFT) % T2;
+  const pos = new Int32Array(T2);
+  for (let i = 0; i < T2; i++) pos[order[i]] = i;
+  const subInv = new Int32Array(T2);
+  for (let q = 0; q < T2; q++) subInv[q] = (q - sOff + T2) % T2;
+  const invPerm = new Int32Array(cols * rows);
+  const tilePerm = v3TilePerm(cols, rows, v3Seed(w, h, T, salt));
+  for (let d = 0; d < cols * rows; d++) invPerm[tilePerm[d]] = d;
+
+  /* 输出分辨率 = 缩略图能提供的最高原图分辨率 (再高只是插值空气) */
+  const S = encW / tw;                                   // 编码图 → 缩略图 的缩小倍数
+  const outW = Math.max(1, Math.min(w, Math.round(w / S)));
+  const outH = Math.max(1, Math.min(h, Math.round(h / S)));
+  const stepX = w / outW, stepY = h / outH;
+  const out = new Uint8ClampedArray(outW * outH * 4);
+  const sd = img.data, sw = tw, sh = th;
+
+  /* 双线性采样 (坐标已换算到缩略图空间; 越界钳边) */
+  function sample(fx, fy) {
+    let x0 = Math.floor(fx), y0 = Math.floor(fy);
+    const ax = fx - x0, ay = fy - y0;
+    let x1 = x0 + 1, y1 = y0 + 1;
+    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+    if (x1 < 0) x1 = 0; if (y1 < 0) y1 = 0;
+    if (x0 > sw - 1) x0 = sw - 1; if (y0 > sh - 1) y0 = sh - 1;
+    if (x1 > sw - 1) x1 = sw - 1; if (y1 > sh - 1) y1 = sh - 1;
+    const i00 = (y0 * sw + x0) * 4, i10 = (y0 * sw + x1) * 4;
+    const i01 = (y1 * sw + x0) * 4, i11 = (y1 * sw + x1) * 4;
+    const w00 = (1 - ax) * (1 - ay), w10 = ax * (1 - ay), w01 = (1 - ax) * ay, w11 = ax * ay;
+    return [
+      sd[i00] * w00 + sd[i10] * w10 + sd[i01] * w01 + sd[i11] * w11,
+      sd[i00 + 1] * w00 + sd[i10 + 1] * w10 + sd[i01 + 1] * w01 + sd[i11 + 1] * w11,
+      sd[i00 + 2] * w00 + sd[i10 + 2] * w10 + sd[i01 + 2] * w01 + sd[i11 + 2] * w11,
+      sd[i00 + 3] * w00 + sd[i10 + 3] * w10 + sd[i01 + 3] * w01 + sd[i11 + 3] * w11,
+    ];
+  }
+
+  for (let oy = 0; oy < outH; oy++) {
+    const fy = oy * stepY;
+    const ty = Math.floor(fy / T), tyy = fy - ty * T;
+    const j = tyy | 0;
+    for (let ox = 0; ox < outW; ox++) {
+      const fx = ox * stepX;
+      const tx = Math.floor(fx / T), txx = fx - tx * T;
+      const i = txx | 0;
+      const ts = ty * cols + tx;                    // 源 tile (原图侧)
+      const d = invPerm[ts];                        // 它现在在编码图的哪个 tile
+      const curvePos = pos[j * T + i];              // 该像素在曲线上的位置
+      const srcPix = order[subInv[curvePos]];       // 逆平移后的源像素 (tile 内索引)
+      const syy = (srcPix / T) | 0, sxx = srcPix % T;
+      const X = ((d % cols) * T + sxx + F) / S;     // 编码图坐标 → 缩略图坐标
+      const Y = (((d / cols) | 0) * T + syy + F) / S;
+      const c = sample(X, Y);
+      const o = (oy * outW + ox) * 4;
+      out[o] = c[0]; out[o + 1] = c[1]; out[o + 2] = c[2]; out[o + 3] = c[3];
+    }
+  }
+  /* 【降噪】快解走的是 webp 有损编码: 量化噪声被逆置换打散成撒满画面的彩点,
+   *   在平坦区最刺眼。降噪后实测反而【更接近真图】(MAE 2.81 → 2.42), 不只是"看着干净"。 */
+  const den = opts.denoise === false ? out : previewDenoise({ width: outW, height: outH, data: out }, opts.denoiseThr || 18).data;
+  return {
+    ok: true, width: outW, height: outH, data: den, layout: 'v3-preview',
+    preview: true, scale: S, tile: T, encW, encH, fitErr: +fit.err.toFixed(4),
+    denoised: opts.denoise !== false,
+  };
+}
+
+/* ---------- 预览图降噪: 阈值 3×3 平均 ----------
+ * 双边滤波的高斯核换成【硬阈值】, 避免每像素跑 9 次 exp (那要 1.4s, 不可接受)。
+ * 实测 (1304×2072 真图, 337KB webp 快解):
+ *   不降噪   MAE 2.81  噪声能量 5.28
+ *   T=14     MAE 2.42  噪声 1.91     ← 76ms
+ *   T=20     MAE 2.45  噪声 1.49
+ * 取 T=18: 降噪约 3 倍, 且比不降噪更贴近真图。 */
+function previewDenoise(im, T) {
+  const thr = T > 0 ? T : 18;
+  const w = im.width | 0, h = im.height | 0, d = im.data;
+  const o = new Uint8ClampedArray(d.length);
+  o.set(d);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const c = (y * w + x) * 4;
+      for (let ch = 0; ch < 3; ch++) {
+        const cv = d[c + ch];
+        let sum = cv, cnt = 1;
+        for (let dy = -1; dy <= 1; dy++) {
+          const row = ((y + dy) * w + x) * 4;
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const v = d[row + dx * 4 + ch];
+            const dv = v - cv;
+            if (dv <= thr && dv >= -thr) { sum += v; cnt++; }
+          }
+        }
+        o[c + ch] = sum / cnt;
+      }
+    }
+  }
+  return { width: w, height: h, data: o };
+}
+
 /* ---------- Node / 浏览器 / ServiceWorker 三端导出 ---------- */
 const API = {
   VERSION, MAGIC,
-  encodeImage, decodeImage, detectMeta, readMeta,
+  encodeImage, decodeImage, decodePreview, previewDenoise, detectMeta, readMeta,
   encodeImageV3, decodeImageV3, readMetaV3, writeMetaV3,
   probeMagic, detectFrame,
   makePRNG, saltTail, fnv1a, shufflePerm, hilbertOrder, v3TileSize,

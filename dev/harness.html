@@ -347,9 +347,33 @@
     if (!d) return 'no-diag';
     return d.getAttributeNames().map((a) => a + '=' + d.getAttribute(a)).join(' | ').slice(0, 300);
   })();
-  ok('消息流里的喵图被自动解码', imgEl.dataset.moeScan === 'decoded',
-    'scan=' + imgEl.dataset.moeScan + ' keys=' + Object.keys(imgEl.dataset).join(',') + ' ‖ ' + diagAttrs);
+  /* 自动还原就一种结果: moeScan='decoded' (可能是视觉无损的近似版, 但界面上就是已解析)。
+   * 逐像素精确的原图只在下载/手动解码时才拉。 */
+  ok('消息流里的喵图被自动还原', imgEl.dataset.moeScan === 'decoded',
+    'scan=' + imgEl.dataset.moeScan + ' appr=' + imgEl.dataset.moeApprox + ' keys=' + Object.keys(imgEl.dataset).join(',') + ' ‖ ' + diagAttrs);
   ok('解码后换成 blob: 原图', /^blob:/.test(String(imgEl.currentSrc || imgEl.src)), String(imgEl.currentSrc || imgEl.src).slice(0, 24));
+  /* 【角标文案】只一种: 已解析 (自己发的 已混淆)。不再有「快解」档 —— 主人 2026-12:
+   * 视觉无损就够, 完整无损只在下载时用, 界面上不区分两档。
+   * 仿真页没有 Discord 的消息容器 (msgAnchor 要 [class*="message__"] 或 li),
+   * 所以这里自己搭一条最小消息验证文案映射。 */
+  (function () {
+    const li = document.createElement('li');
+    li.className = 'message__test';
+    li.style.cssText = 'position:relative;width:320px;height:220px;';
+    const im = document.createElement('img');
+    im.src = imgEl.getAttribute('src');
+    im.dataset.moeDim = '240x180';
+    im.dataset.moeScan = 'decoded';
+    li.appendChild(im);
+    document.body.appendChild(li);
+    try {
+      window.__MoeUI.tagAvatar(im, 'decoded', false);
+      const tag = li.querySelector('.moe-msg-tag');
+      const txt = tag ? tag.textContent : '';
+      ok('还原后角标直接写「已解析」', /已解析|已混淆/.test(txt) && !/快解/.test(txt), 'tag=' + JSON.stringify(txt));
+      ok('已解析后就有「下载」按钮', !!li.querySelector('.moe-msg-dl'), 'dl=' + !!li.querySelector('.moe-msg-dl'));
+    } finally { li.remove(); }
+  })();
 
   /* ---------- 5.5 「解码本页所有图片」重扫后仍然收敛 ---------- */
   document.getElementById('scan').click();
@@ -739,6 +763,82 @@
     JSON.stringify(Object.keys(ui15).filter((k) => /probe|tile|gw|verdict|harvest|scanEmoji/.test(k))));
   ok('data-moe-lock 固化标记按 3.7.11 机制存在',
     tLock12.getAttribute('data-moe-lock') === '1800000000000000001', '在位');
+
+
+  /* ---------- 16. 缩略图预览解码 (真 canvas 取样, 不 mock) ---------- */
+  await (async function () {
+    const Core = window.__MoeGuardCore;
+    ok('核心里有 decodePreview', !!(Core && typeof Core.decodePreview === 'function'), typeof (Core || {}).decodePreview);
+    if (!Core || !Core.decodePreview) return;
+    /* 造一张有结构的图 (大色块 + 渐变 + 圆盘 + 斜线) */
+    const W = 1024, H = 768;
+    const c0 = document.createElement('canvas'); c0.width = W; c0.height = H;
+    const g0 = c0.getContext('2d');
+    for (let i = 0; i < 4; i++) {
+      g0.fillStyle = ['#3a6ea5', '#a53a3a', '#3aa56e', '#6e3aa5'][i];
+      g0.fillRect((i % 2) * W / 2, ((i / 2) | 0) * H / 2, W / 2, H / 2);
+    }
+    const grad = g0.createLinearGradient(0, 0, W, H);
+    grad.addColorStop(0, 'rgba(255,255,255,0.85)'); grad.addColorStop(1, 'rgba(0,0,0,0.55)');
+    g0.fillStyle = grad; g0.fillRect(0, 0, W, H);
+    g0.fillStyle = '#faf6f0'; g0.beginPath(); g0.arc(W * 0.3, H * 0.65, W * 0.12, 0, Math.PI * 2); g0.fill();
+    g0.strokeStyle = '#111'; g0.lineWidth = H * 0.04; g0.beginPath();
+    g0.moveTo(0, H * 0.2); g0.lineTo(W, H * 0.7); g0.stroke();
+    const flat = g0.getImageData(0, 0, W, H);
+    const orig = { width: W, height: H, data: new Uint8ClampedArray(flat.data) };
+
+    const enc = Core.encodeImage(orig, {});
+    /* 编码图 → PNG 字节 → ImageBitmap → 画到 500px 宽画布 = Discord 缩略图 */
+    const ec = document.createElement('canvas'); ec.width = enc.width; ec.height = enc.height;
+    const eg = ec.getContext('2d');
+    const eimg = eg.createImageData(enc.width, enc.height);
+    eimg.data.set(enc.data);
+    eg.putImageData(eimg, 0, 0);
+    const thumbW = 500, thumbH = Math.round(enc.height * thumbW / enc.width);
+    const tc = document.createElement('canvas'); tc.width = thumbW; tc.height = thumbH;
+    tc.getContext('2d').drawImage(ec, 0, 0, thumbW, thumbH);
+    const thumb = tc.getContext('2d').getImageData(0, 0, thumbW, thumbH);
+
+    const t0 = performance.now();
+    const pv = Core.decodePreview({ width: thumb.width, height: thumb.height, data: thumb.data }, { w: W, h: H, salt: '' });
+    const ms = Math.round(performance.now() - t0);
+    ok('缩略图预览解码成立 (真实浏览器 ImageData)', pv && pv.ok, pv && pv.reason ? ('reason=' + pv.reason) : ('输出 ' + pv.width + 'x' + pv.height + ' · ' + ms + 'ms · S=' + pv.scale.toFixed(2)));
+
+    /* 亮度相关系数: 预览 vs 真图降采样 */
+    function luma(im) {
+      const n = im.width * im.height, out = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const o = i * 4;
+        out[i] = im.data[o] * 0.299 + im.data[o + 1] * 0.587 + im.data[o + 2] * 0.114;
+      }
+      return out;
+    }
+    function corr(a, b) {
+      const n = a.length; let sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+      for (let i = 0; i < n; i++) { sa += a[i]; sb += b[i]; saa += a[i] * a[i]; sbb += b[i] * b[i]; sab += a[i] * b[i]; }
+      return (n * sab - sa * sb) / Math.sqrt((n * saa - sa * sa) * (n * sbb - sb * sb));
+    }
+    const truthC = document.createElement('canvas'); truthC.width = pv.width; truthC.height = pv.height;
+    truthC.getContext('2d').drawImage(c0, 0, 0, pv.width, pv.height);
+    const truth = truthC.getContext('2d').getImageData(0, 0, pv.width, pv.height);
+    const cPv = corr(luma({ width: pv.width, height: pv.height, data: pv.data }), luma(truth));
+    const cRaw = corr(luma({ width: pv.width, height: pv.height, data: (function () {
+      /* 未解码基线: 同一张缩略图直接拉到预览尺寸 */
+      const bc = document.createElement('canvas'); bc.width = pv.width; bc.height = pv.height;
+      bc.getContext('2d').drawImage(tc, 0, 0, pv.width, pv.height);
+      return bc.getContext('2d').getImageData(0, 0, pv.width, pv.height).data;
+    })() }), luma(truth));
+    ok('预览与真图相关 (真浏览器)', cPv > 0.9, 'corr=' + cPv.toFixed(3) + ' 未解码基线=' + cRaw.toFixed(3));
+
+    /* 预览产物能编码成 PNG 并画出 (走的是真实 pack 链, 不是只有数据) */
+    const pvCanvas = document.createElement('canvas');
+    pvCanvas.width = pv.width; pvCanvas.height = pv.height;
+    const pvIm = pvCanvas.getContext('2d').createImageData(pv.width, pv.height);
+    pvIm.data.set(pv.data);
+    pvCanvas.getContext('2d').putImageData(pvIm, 0, 0);
+    const blob = await new Promise((r) => pvCanvas.toBlob(r, 'image/png'));
+    ok('预览图能落成 PNG blob', !!(blob && blob.size > 1000), blob ? (Math.round(blob.size / 1024) + 'KB') : 'null');
+  })();
 
   await report();
 })();

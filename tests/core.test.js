@@ -654,6 +654,135 @@ test('性能: 1MP 图编码+解码 < 1500ms', () => {
   console.log(`       (1MP: 编码 ${t1 - t0}ms / 解码 ${t2 - t1}ms)`);
 });
 
+
+/* ══════════════════ 缩略图预览解码 (decodePreview) ══════════════════
+ * 目标: 只给一张被平台缩过、还过一遍有损编码的缩略图, 也要能还出可辨认的预览。
+ * 判定标准用「亮度相关系数」而不是像素级相等 —— 这一层天生有损, 要求精确是错的。
+ * 反向断言同样重要: 不解码时相关系数必须很低, 否则这条用例证明不了什么。 */
+function downsample(im, tw) {
+  const s = im.width / tw, ow = tw, oh = Math.max(1, Math.round(im.height / s));
+  const out = new Uint8ClampedArray(ow * oh * 4);
+  for (let y = 0; y < oh; y++) for (let x = 0; x < ow; x++) {
+    const x0 = Math.floor(x * s), x1 = Math.min(im.width, Math.max(x0 + 1, Math.floor((x + 1) * s)));
+    const y0 = Math.floor(y * s), y1 = Math.min(im.height, Math.max(y0 + 1, Math.floor((y + 1) * s)));
+    let r = 0, g = 0, b = 0, a = 0, n = 0;
+    for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) {
+      const i = (yy * im.width + xx) * 4;
+      r += im.data[i]; g += im.data[i + 1]; b += im.data[i + 2]; a += im.data[i + 3]; n++;
+    }
+    const o = (y * ow + x) * 4;
+    out[o] = r / n; out[o + 1] = g / n; out[o + 2] = b / n; out[o + 3] = a / n;
+  }
+  return { width: ow, height: oh, data: out };
+}
+function lumaCorr(a, b) {
+  const n = Math.min(a.data.length, b.data.length) / 4 | 0;
+  let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
+  for (let p = 0; p < n; p++) {
+    const i = p * 4;
+    const x = a.data[i] * 0.299 + a.data[i + 1] * 0.587 + a.data[i + 2] * 0.114;
+    const y = b.data[i] * 0.299 + b.data[i + 1] * 0.587 + b.data[i + 2] * 0.114;
+    sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y;
+  }
+  return (n * sxy - sx * sy) / Math.sqrt((n * sxx - sx * sx) * (n * syy - sy * sy));
+}
+/** 有结构的测试图 (大色块+渐变+圆盘+斜线)。
+ *  不能用 makeData 那种纯噪声: 噪声本身没有空间结构, 缩略图里没有可还原的东西,
+ *  相关系数必然接近 0 —— 这条用例要验的是「构型能不能还回来」, 不是「噪声能不能还回来」。 */
+function makeStructured(w, h) {
+  const d = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4;
+    let r = 30 + 180 * (x / w), g = 40 + 150 * (y / h), b = 60 + 120 * ((x + y) / (w + h));
+    if ((((x / w) * 4) | 0) % 2 === 0) { r = Math.min(255, r + 40); b = Math.max(0, b - 30); }
+    const dx = x - w * 0.3, dy = y - h * 0.65;
+    if (dx * dx + dy * dy < Math.pow(w * 0.12, 2)) { r = 250; g = 240; b = 235; }
+    if (Math.abs((y - x * 0.5) - h * 0.2) < h * 0.02) { r = 20; g = 20; b = 20; }
+    d[i] = r; d[i + 1] = g; d[i + 2] = b; d[i + 3] = 255;
+  }
+  return { width: w, height: h, data: d };
+}
+
+test('缩略图预览解码: 只给 500px 缩略图也能还出可辨认的画面', () => {
+  const w = 1024, h = 768;
+  const orig = makeStructured(w, h);
+  const enc = encodeImage(orig, {});
+  const thumb = downsample({ width: enc.width, height: enc.height, data: enc.data }, 500);
+  const pv = core.decodePreview(thumb, { w, h, salt: '' });
+  assert.strictEqual(pv.ok, true, 'preview decode failed: ' + pv.reason);
+  assert.ok(pv.scale > 1.5, '缩略图倍数不合理: ' + pv.scale);
+  assert.ok(pv.width <= w && pv.height <= h, '预览不该超过原图尺寸');
+  const truth = downsample(orig, pv.width);
+  const cPv = lumaCorr({ width: pv.width, height: pv.height, data: pv.data }, truth);
+  const cRaw = lumaCorr(thumb, truth);
+  assert.ok(cPv > 0.9, '预览与真图相关性太低: ' + cPv.toFixed(3));
+  assert.ok(cPv - cRaw > 0.4, '与未解码几乎没差别, 用例无意义: ' + cRaw.toFixed(3));
+});
+test('缩略图预览解码: 比例不对的图拒绝解码 (不硬解出一团糊)', () => {
+  const w = 1024, h = 1536;
+  const orig = makeData(w, h, 'preview-ratio');
+  const enc = encodeImage(orig, {});
+  // 把编码图裁成完全不同的长宽比, 再缩成缩略图
+  const cw = Math.min(enc.width, 400);
+  const cropped = { width: cw, height: enc.height, data: new Uint8ClampedArray(cw * enc.height * 4) };
+  for (let y = 0; y < enc.height; y++) for (let x = 0; x < cw; x++) {
+    const s = (y * enc.width + x) * 4, d = (y * cw + x) * 4;
+    cropped.data[d] = enc.data[s]; cropped.data[d + 1] = enc.data[s + 1];
+    cropped.data[d + 2] = enc.data[s + 2]; cropped.data[d + 3] = enc.data[s + 3];
+  }
+  const thumb = downsample(cropped, 300);
+  const pv = core.decodePreview(thumb, { w, h, salt: '' });
+  assert.strictEqual(pv.ok, false);
+  assert.strictEqual(pv.reason, 'no-fit');
+});
+
+/* ---------- 快解降噪 (2026-12 主人: "噪点还是有点多") ----------
+ * 快解拿的是 webp 有损版本, 量化噪声被逆置换打散成满画面彩点。
+ * 阈值 3×3 平均 (双边的高斯核换硬阈值, 避免每像素 9 次 exp) 实测:
+ *   真图 1304×2072: 不降噪 MAE 2.81 / 噪声 5.28 → T=14: MAE 2.42 / 噪声 1.91
+ * 这里用合成数据固定住「降噪确实降了噪声, 且没把细节抹平」。 */
+test('快解降噪: 压掉撒点噪声, 但保留真实边缘', () => {
+  const w = 120, h = 90;
+  // 左半平坦灰 + 右半竖条纹 (细节), 再叠 ±30 的撒点噪声
+  const clean = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const v = x < 60 ? 120 : (x % 8 < 4 ? 40 : 210);
+      clean[i] = v; clean[i + 1] = v; clean[i + 2] = v; clean[i + 3] = 255;
+    }
+  }
+  const noisy = new Uint8ClampedArray(clean);
+  const rnd = makePRNG('denoise');
+  /* 撒点幅度按 webp 量化的真实量级 (±8); ±30 那种大噪点会超出阈值 18,
+   * 被降噪器当成「真边缘」保留 —— 那是设计上的保护, 不是失效。 */
+  for (let i = 0; i < noisy.length; i += 4) {
+    const d = ((rnd() % 17) - 8);
+    noisy[i] += d; noisy[i + 1] += d; noisy[i + 2] += d;
+  }
+  const out = core.previewDenoise({ width: w, height: h, data: noisy }, 18);
+  const mad = (a, b) => {
+    let s = 0, n = 0;
+    for (let i = 0; i < a.length; i++) { if (i % 4 === 3) continue; s += Math.abs(a[i] - b[i]); n++; }
+    return s / n;
+  };
+  const before = mad(noisy, clean), after = mad(out.data, clean);
+  assert.ok(after < before * 0.75, '降噪后与干净图的误差应明显变小: ' + before.toFixed(1) + ' → ' + after.toFixed(1));
+
+  /* 反面: 大幅偏差 (±30) 必须被当成细节保留, 不得抹成中间调 */
+  const rough = new Uint8ClampedArray(clean);
+  for (let i = 0; i < rough.length; i += 4) { const d = ((rnd() % 61) - 30); rough[i] += d; rough[i + 1] += d; rough[i + 2] += d; }
+  const outRough = core.previewDenoise({ width: w, height: h, data: rough }, 18);
+  const roughMoved = mad(outRough.data, rough);
+  assert.ok(roughMoved > 3, '超过阈值的大偏差不能被当噪点抹平 (实际移动 ' + roughMoved.toFixed(2) + ')');
+
+  const at = (d, x, y) => d[(y * w + x) * 4];
+  const edgeBefore = Math.abs(at(clean, 59, 45) - at(clean, 60, 45));
+  const edgeAfter = Math.abs(at(out.data, 59, 45) - at(out.data, 60, 45));
+  assert.ok(edgeAfter > edgeBefore * 0.6, '真实边界要留住: ' + edgeBefore + ' → ' + edgeAfter);
+  assert.ok(Math.abs(at(out.data, 100, 45) - at(clean, 100, 45)) < 40, '条纹内部不能被抹成中间调');
+});
+
 runAll().then(() => {
   console.log(`
 结果: ${passed} 通过, ${failed} 失败`);

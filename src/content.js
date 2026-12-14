@@ -49,7 +49,7 @@
   if (!Core || !FMT) { stamp('fatal', 'no-core-or-fmt'); return; }
 
   const EXT = (() => { try { return !!(chrome && chrome.runtime && chrome.runtime.id); } catch (e) { return false; } })();
-  const DEFAULTS = { enabled: true, autoDecode: true, badge: true, tile: 0, salt: '', maxDim: 0, skipAnimated: true, nsfwOnly: true, nsfwThreshold: 0.7, reviewMode: 'local', apiProvider: 'generic', apiUrl: '', apiUser: '', apiKey: '' };
+  const DEFAULTS = { enabled: true, autoDecode: true, previewDecode: true, previewDenoise: true, losslessExact: true, badge: true, tile: 0, salt: '', maxDim: 0, skipAnimated: true, nsfwOnly: true, nsfwThreshold: 0.7, reviewMode: 'local', apiProvider: 'generic', apiUrl: '', apiUser: '', apiKey: '' };
   const cfg = Object.assign({}, DEFAULTS);
 
   /* ---------- 诊断印记 ---------- */
@@ -84,16 +84,46 @@
 
   /* Firefox content 直抓签名附件，无需等待事件页，也不来回转 base64。
    * 其他扩展优先后台 (页面 CSP 可能阻断)，超过 1.2s 才发一笔直抓兜底。 */
+  /* 【空闲超时, 不是总时长】实测: 同一张 3.95MB 的喵图走代理 46KB/s → 要 86 秒;
+   * 而 4.92MB 的另一张 202KB/s → 24 秒。旧版用「总时长 12 秒」硬砍, 这两张永远下不完,
+   * 表现就是「小图秒解、大图死活不解」。现在改成: 只要还在收字节就一直等,
+   * 连续 IDLE_MS 收不到一个字节才算真卡死。 */
+  const IDLE_MS = 15000;
   async function fetchDirect(url, range, signal) {
     try {
       const opt = { credentials: 'omit', cache: 'no-store', signal };
       if (range) opt.headers = { Range: 'bytes=' + range };
       const r = await fetch(url, opt);
       if (!r.ok) throw new Error('HTTP ' + r.status);
-      const raw = new Uint8Array(await r.arrayBuffer());
+      const mimeHdr = r.headers.get('content-type') || 'image/png';
+      const lenHdr = Number(r.headers.get('content-length') || 0);
+      const reader = (r.body && typeof r.body.getReader === 'function') ? r.body.getReader() : null;
+      let raw;
+      if (reader) {
+        const parts = [];
+        let total = 0;
+        for (;;) {
+          const got = await Promise.race([
+            reader.read(),
+            new Promise((res) => setTimeout(() => res({ __idle: true }), IDLE_MS)),
+          ]);
+          if (got && got.__idle) {
+            try { reader.cancel(); } catch (e) {}
+            throw new Error('idle:' + IDLE_MS + 'ms recv=' + total + '/' + (lenHdr || '?'));
+          }
+          if (got.done) break;
+          parts.push(got.value);
+          total += got.value.length;
+        }
+        raw = new Uint8Array(total);
+        let o = 0;
+        for (const p2 of parts) { raw.set(p2, o); o += p2.length; }
+      } else {
+        raw = new Uint8Array(await r.arrayBuffer());
+      }
       let bytes = raw;
       if (FMT.crossRealm) { bytes = new Uint8Array(raw.length); bytes.set(raw); }
-      return { ok: true, bytes, mime: r.headers.get('content-type') || 'image/png' };
+      return { ok: true, bytes, mime: mimeHdr };
     } catch (e) { return { ok: false, error: String(e) }; }
   }
   function fetchImg(url, range, opts) {
@@ -102,7 +132,10 @@
       const extCtl = opts && opts.ctl;
       const ctl = extCtl || new AbortController();
       let done = false, direct = false, bg = false, directErr = '', bgErr = '', hedge;
-      const timer = setTimeout(() => finish({ ok: false, error: 'timeout:12s' }), 12000);
+      /* 【按用途分开的预算】预筛只要 128 字节 → 10 秒足够;
+       * 整图可能几 MB、代理下几十秒 → 给足, 真正的卡死由 fetchDirect 的空闲超时兜底。 */
+      const budget = range ? 10000 : 300000;
+      const timer = setTimeout(() => finish({ ok: false, error: 'timeout:' + (budget / 1000) + 's' }), budget);
       function finish(r) {
         if (done) return;
         done = true;
@@ -142,7 +175,9 @@
         } catch (e) { bgFailed(String(e)); }
       }
       if (!EXT || FMT.crossRealm) startDirect();
-      else { hedge = setTimeout(startDirect, 1200); startBg(); }
+      /* 后台页兜底 1200ms → 600ms: 火狐 MV3 后台睡死后这条兜底是常态路径,
+       * 每张图白等 1.2s 就是「有时慢一拍」的来源。 */
+      else { hedge = setTimeout(startDirect, 600); startBg(); }
     });
   }
   function tele(data) { if (EXT) { try { chrome.runtime.sendMessage({ action: 'moe-telemetry', data }); } catch (e) {} } }
@@ -225,6 +260,7 @@
    * 尺寸整除作为辅助兜底 (兼容旧版无标记块的图)。
    * -------------------------------------------------- */
   const prefilterCache = new Map(); // attachKey → Promise<'moe'|'legacy'|'no'|'retry'>
+  const markerCache = new Map();    // attachKey → {w,h,B,saltOk}  给缩略图预览用
   const fullBytes = new Map();      // url → {bytes, mime}: 预筛时顺手拿到的完整字节, 解码时复用
   let prefilterErr = '';            // 最近一次预筛失败的真实原因 (进诊断面板, 不能再吞)
   function prefilter(url) {
@@ -243,6 +279,8 @@
       if (b.length > 128 && b.length < 12 * 1024 * 1024 && fullBytes.size < 32) fullBytes.set(attachKey(url), { bytes: b, mime: fr.mime });
       if (!Core.isPng(b)) return 'no';
       const mk = Core.pngReadMarker(b, cfg.salt);
+      /* 顺手留下 marker: 缩略图预览解码要用它里面的 w/h (种子和 tile 网格全靠这两个数) */
+      if (mk) { try { markerCache.set(pkey, mk); } catch (e) {} }
       if (mk) return mk.saltOk ? 'moe' : 'no';
       if (b.length >= 24) {
         const w = (b[16] << 24 | b[17] << 16 | b[18] << 8 | b[19]) >>> 0;
@@ -276,18 +314,20 @@
    * 为何要单独开一份: cache 里是 Promise, 取值得 await → 一个微任务后才能换 src,
    *   而大图弹窗那一帧已经把混淆图画出来了 (主人看到的“先闪一下混淆图”)。
    *   有了同步索引就能在节点插入的同一个任务里直接置换。 */
-  const decodedSync = new Map();
+  /* 【统一索引】附件路径 → 屏幕上那份还原图 (objectURL / 尺寸 / 是否逐像素精确)。
+   * 为何要同步索引: 大图弹窗那一帧已经把混淆图画出来了, 只有同步表能同任务内换掉它。 */
+  const shownSync = new Map();
   /** 附件身份键: 只用 pathname (/attachments/<频道>/<附件id>/<文件名>)
    *  为何不用完整 URL: Discord 的签名参数 ex/is/hm 会定期刷新,
    *  列表缩图与大图拿到的签名可能不同 → 完整 URL 做键会认不出是同一张。 */
   function attachKey(u) {
     try { return new URL(u, location.href).pathname; } catch (e) { return String(u || ''); }
   }
-  function decodeUrl(origUrl, skipPrefilter) {
+  function decodeUrl(origUrl, skipPrefilter, force) {
     /* 【键 = 附件身份, 不是签名 URL】ex/is/hm 会刷新, 拿完整 URL 当键等于每次都当新图:
      * 滚回去、开大图、签名续签都会重复下载同一张 (这是"抓图慢"的隐藏来源之一)。 */
     const key = attachKey(origUrl);
-    if (cache.has(key)) return cache.get(key);
+    if (!force && cache.has(key)) return cache.get(key);
     const p = (async () => {
       /* 【两笔请求并行】预筛(128B)与整图以前是串行: 先等一个 RTT 拿头, 再花几百 KB 下载。
        * 现在同时发: 预筛说"不是喵图"就把整图请求掐掉 (只浪费一小段), 说是就等那份下载。
@@ -297,7 +337,7 @@
       let frP = null;
       let fr = fullBytes.get(key);
       if (fr) fullBytes.delete(key);              // 用完即弃, 不长期占内存
-      else frP = fetchImg(origUrl, null, { ctl }).catch((e) => ({ ok: false, error: String(e) }));
+      else frP = fetchExactBytes(origUrl, ctl);
       const pre = await preP;
       if (pre === 'no') {
         try { ctl.abort(); } catch (e) {}
@@ -398,7 +438,7 @@
       if (!s) return false;
       let full = '';
       if (/^(blob:|data:)/.test(s)) {
-        if (img.dataset.moeScan === 'decoded') return false;    // 解码产物本身就是全尺寸
+        if (img.dataset.moeScan === 'decoded') return false;    // 还原图本身就是全尺寸, 不能再换成混淆原图
         // 2026+ blob: 渲染 —— blob 是媒体代理的降采样 webp, 原图在锚点 href 上
         full = origUrlFor(img);
         if (!full) return false;
@@ -433,48 +473,60 @@
   }
 
 
-  /** 把解码结果落到 img 上 (扫描与即时置换共用一条路) */
-  function applyDecoded(img, raw, r) {
-    let url = r.url;
-    if (!url) {
-      url = URL.createObjectURL(r.blob);
-      r.url = url;                                    // 存回去, 后续复用同一个 objectURL
-    }
+  /** 【统一上屏】一张还原图落到 img 上 (列表 / 大图共用一条路)
+   *  rec.precise=false → 视觉无损的快还原 (原尺寸 avif)
+   *  rec.precise=true  → 逐像素精确版 (只在下载时才会产出)
+   *  两者界面上都是「已解析」—— 主人 2026-12 的口径: 视觉无损就够,
+   *  完整无损只在【下载】时才拉。 */
+  function applyShown(img, raw, rec) {
+    let url = rec.url;
+    if (!url) { url = URL.createObjectURL(rec.blob); rec.url = url; }
+    const prev = img.dataset.moeUrl;
     img.dataset.moeOrig = raw;
     img.dataset.moeScan = 'decoded';
     img.dataset.moeScanSrc = raw;
-    img.dataset.moeUrl = url;   // 记住我们写的 src, 用于识别「被 Discord 重渲染覆盖」
-    /* 【必须先比再写】赋值相同的 src 仍会触发 MutationObserver 记录
-     * (DOM 规范: setAttribute 不做相等短路), 而观察器回调里又会回到这里
-     * → 微任务无限循环, 页面直接冻住 (3.4.1 实测过)。 */
-    if (img.getAttribute('src') !== url) {
-      img.removeAttribute('srcset');
-      img.src = url;
-    }
-    fitDecoded(img, r.width, r.height);
-    img.dataset.moeDim = r.width + 'x' + r.height;
-    img.dataset.moeMeta = r.hasMeta ? '1' : '0';
-    decodedSync.set(attachKey(raw), r);
-    tagAvatar(img, 'decoded', !!r.hasMeta);
+    img.dataset.moeUrl = url;
+    img.dataset.moeDim = rec.width + 'x' + rec.height;
+    img.dataset.moeMeta = rec.hasMeta ? '1' : '0';
+    if (rec.precise) delete img.dataset.moeApprox; else img.dataset.moeApprox = '1';
+    if (img.getAttribute('src') !== url) { img.removeAttribute('srcset'); img.src = url; }
+    fitDecoded(img, rec.width, rec.height);
+    shownSync.set(attachKey(raw), rec);
+    if (prev && prev !== url) revokeIfUnused(prev, img);
+    tagAvatar(img, 'decoded', !!rec.hasMeta);
+  }
+
+  /** 同一份 objectURL 可能同时显示在列表和大图里 → 没人用了才收回内存 */
+  function revokeIfUnused(url, keep) {
+    if (!url) return;
+    try {
+      for (const im of document.querySelectorAll('img[data-moe-url]')) {
+        if (im === keep) continue;
+        if (im.dataset.moeUrl === url) return;
+      }
+    } catch (e) { return; }
+    try { URL.revokeObjectURL(url); } catch (e) {}
+  }
+
+  /** 精确版上屏 (下载链 / 手动解码走这里) */
+  function applyDecoded(img, raw, r) {
+    r.precise = true;
+    applyShown(img, raw, r);
   }
 
   /** 即时置换: 新 img 插入的同一个任务里就把 src 换掉 (不等 await)
-   * 解决【点开大图先闪一下混淆图】: 大图与缩图同一个附件路径,
-   *   列表里那张已经解码过 → 直接用现成的 objectURL, 零延迟。
-   * 返回 true = 已处理完, 不需要再走异步解码。 */
+   * 解决【点开大图先闪一下混淆图】: 大图与缩图同一个附件路径, 直接拿现成的 objectURL。
+   * 返回 true = 已处理完, 不需要再走异步还原。 */
   function swapIfKnown(img) {
-    /* 【关键防循环】已接管的图直接跳。
-     * 不能只靠 raw 是不是 blob 来判: 刚写完 img.src 后, currentSrc 还是旧的
-     * CDN 地址 (资源选择是异步的) → 又会命中 decodedSync → 又写一次 src → 死循环。
-     * 【2026+】Discord 重渲染可能把 src 覆盖回它自己的 blob → 比对 moeUrl,
-     * 不一致就不再跳过, 由 decodedSync 立刻夺回来。 */
+    /* 【关键防循环】已接管的图直接跳: 刚写完 src 后 currentSrc 仍是旧地址 →
+     * 又命中同步表 → 又写一次 src → 死循环 (DOM 规范: setAttribute 不做相等短路)。 */
     if (img.dataset.moeScan === 'decoded' && img.dataset.moeUrl === img.getAttribute('src')) return true;
     let raw = img.currentSrc || img.src || '';
     if (!raw || /^(blob:|data:)/.test(raw)) raw = origUrlFor(img);   // 2026+ blob: 渲染
     if (!raw || !isAttachment(raw)) return false;
-    const hit = decodedSync.get(attachKey(raw));
+    const hit = shownSync.get(attachKey(raw));
     if (!hit || !hit.url) return false;
-    applyDecoded(img, raw, hit);
+    applyShown(img, raw, hit);
     return true;
   }
   /* ---------- 视窗优先的解码队列 ----------
@@ -547,8 +599,178 @@
     }
     pumpDecode();
   }
+  /** 【重签重试】403 / 超时多半是签名过期或一次抖动 —— 页面锚点上的 href 是最新签的,
+   *  拿它重新算一次原图地址再试一遍, 比干等 2s 退避快得多, 也比等 60s 才放弃靠谱。
+   *  每张图只重签一次 (dataset.moeResigned), 失败照旧进退避。 */
+  function resignUrl(img, orig) {
+    try {
+      if (!img || img.dataset.moeResigned === '1') return '';
+      const fresh = origUrlFor(img);
+      if (!fresh) return '';
+      const u = toOriginalUrl(fresh);
+      if (!u || u === orig) return '';
+      img.dataset.moeResigned = '1';
+      return u;
+    } catch (e) { return ''; }
+  }
+  /** 还原图地址: 向媒体代理要【编码图原尺寸】的 avif/webp, 不是页面上那张小缩略图。
+   *  实测 (2026-12, 1304×2072 的喵图):
+   *    页面缩略图 512 宽 → 87KB, 只能解出 421×754 (糊)
+   *    原尺寸 1304 宽   → 337KB, 解出 1072×1920 (= 原图分辨率, MAE 2.8/255)
+   *  也就是多花 250KB 换 2.5 倍像素 —— 5 秒而不是 86 秒, 而且不糊。
+   *  注意: 只带 width 会被代理忽略, 必须 width+height 一起给。 */
+  function fastUrlFor(orig, w, h, tile, ext) {
+    try {
+      const u = new URL(orig, location.href);
+      if (!/^cdn\.discordapp\.com$/i.test(u.hostname)) return '';
+      const T = tile || Core.v3TileSize(w, h);
+      const F = Core.V3_FRAME || 12;
+      const encW = Math.ceil(w / T) * T + 2 * F;
+      const encH = Math.ceil(h / T) * T + 2 * F;
+      u.hostname = 'media.discordapp.net';
+      u.searchParams.set('width', String(encW));
+      u.searchParams.set('height', String(encH));
+      u.searchParams.set('format', ext || 'avif');
+      return u.href;
+    } catch (e) { return ''; }
+  }
+  /** 精确字节的来源链 (点开大图 / 下载 / 手动解码时用):
+   *  ① media 代理的 webp 无损 (RIFF 块 = VP8L): 实测 2.54MB vs 原图 PNG 3.95MB,
+   *     解出来与 PNG 逐像素一致 (MAE 0.000) —— 省 36% 流量, 像素不变
+   *  ② 原图 PNG
+   *  【必须自证】代理若忽略了 quality=lossless 就会回 VP8 (有损) ——
+   *  直接看 RIFF 第 12~15 字节的块类型: VP8L 才是真无损, VP8 立刻弃用改走 PNG。 */
+  function webpLosslessUrl(orig) {
+    try {
+      const u = new URL(orig, location.href);
+      if (!/^cdn\.discordapp\.com$/i.test(u.hostname)) return '';
+      u.hostname = 'media.discordapp.net';
+      u.searchParams.delete('width');
+      u.searchParams.delete('height');
+      u.searchParams.delete('quality');
+      u.searchParams.set('format', 'webp');
+      u.searchParams.set('quality', 'lossless');
+      return u.href;
+    } catch (e) { return ''; }
+  }
+  function isVp8l(bytes) {
+    try {
+      if (!bytes || bytes.length < 16) return false;
+      if (String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== 'RIFF') return false;
+      return String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]) === 'VP8L';
+    } catch (e) { return false; }
+  }
+  async function fetchExactBytes(orig, ctl) {
+    if (cfg.losslessExact !== false) {
+      const u = webpLosslessUrl(orig);
+      if (u) {
+        const fr = await fetchImg(u, null, { ctl }).catch((e) => ({ ok: false, error: String(e) }));
+        if (fr && fr.ok && fr.bytes && isVp8l(fr.bytes)) {
+          stamp('exact', 'webp无损 ' + Math.round(fr.bytes.length / 1024) + 'KB');
+          return fr;
+        }
+        stamp('exact', '无损不可用:' + ((fr && (fr.error || '不是VP8L')) || '?'));
+      }
+    }
+    return fetchImg(orig, null, { ctl }).catch((e) => ({ ok: false, error: String(e) }));
+  }
+
+  /** 【还原图上屏】本地已有字节 → 原尺寸 avif（视觉无损）。
+   *  返回 true = 屏幕上已经是还原图。
+   *  这条路不下载“原图”: 本地字节走 blob / HTTP 缓存, 高清那份是 ~450KB 的 avif。
+   *  逐像素精确的原图只在【下载】时才拉 (见 decodeUrl)。 */
+  let avifBroken = false;      // 浏览器/代理解不了 avif 时置位, 后续直接走 webp
+  async function decodeFast(img, raw, orig) {
+    if (!img) return false;
+    if (img.dataset.moeScan === 'decoded' && !img.dataset.moeApprox) return true;   // 已经是精确版
+    const pre = await prefilter(orig).catch(() => 'retry');
+    if (pre !== 'moe') return false;                 // legacy 图没有 w/h, 解不出网格
+    const mk = markerCache.get(attachKey(orig));
+    if (!mk || !mk.saltOk || !mk.w || !mk.h) return false;
+    let ok = false;
+    /* ① 本地已有字节 (blob / HTTP 缓存) —— 零下载, 先让屏幕上有画面 */
+    const loc = await localBytes(img, raw);
+    let pv = null;
+    if (loc) pv = await applyPreviewBytes(img, raw, orig, mk, loc.bytes, loc.from + ' ' + Math.round(loc.size / 1024) + 'KB');
+    if (pv && pv.scale <= 1.15) return true;         // 本地就够清 → 不必再要高清
+    ok = !!pv;
+    /* ② 原尺寸 avif (~450KB) —— 视觉无损。失败就留着本地那份凑合 */
+    const got = await fetchPreviewSource(img, raw, orig, mk);
+    if (got) { const pv2 = await applyPreviewBytes(img, raw, orig, mk, got.bytes, got.from); if (pv2) ok = true; }
+    return ok;
+  }
+
+  /** 预览字节的【本地】来源: 不发请求就能拿到的那些
+   *  - blob: → Discord 2026+ 用 blob 渲染, 同源可直接 fetch
+   *  - CDN 地址 → force-cache; CDN 带长 max-age, 命中就零网络
+   *  【为何不能直接 canvas 读像素】非 CORS 的图会把 canvas 污染,
+   *  getImageData 直接抛 SecurityError —— 那不是“已在内存就能读”。 */
+  async function localBytes(img, raw) {
+    const s = (img && (img.currentSrc || img.src)) || '';
+    const tries = [];
+    if (/^blob:/i.test(s)) tries.push({ url: s, from: 'blob', opts: undefined });
+    if (raw && /^https?:/i.test(raw)) tries.push({ url: raw, from: 'cache', opts: { cache: 'force-cache', credentials: 'omit' } });
+    for (const t of tries) {
+      try {
+        const r = await fetch(t.url, t.opts);
+        if (!r || !r.ok) continue;
+        const ab = await r.arrayBuffer();
+        if (ab.byteLength > 100) return { bytes: new Uint8Array(ab), from: t.from, size: ab.byteLength };
+      } catch (e) { stamp('preview', 'local:' + t.from + ':' + ((e && e.message) || '?')); }
+    }
+    return null;
+  }
+
+  /** 字节 → 还原图上屏（近似版）; 返回 pv（含 scale）或 null */
+  async function applyPreviewBytes(img, raw, orig, mk, bytes, from) {
+    let low;
+    try { low = await FMT.blobToImageData(new Blob([bytes])); }
+    catch (e) { stamp('preview', (from || '?') + ':decode'); return null; }
+    const pv = Core.decodePreview(low, { w: mk.w, h: mk.h, salt: cfg.salt, tile: cfg.tile || undefined, denoise: cfg.previewDenoise !== false });
+    if (!pv || !pv.ok) { stamp('preview', (from || '?') + ':' + (pv && pv.reason)); return null; }
+    const cur = shownSync.get(attachKey(orig));
+    if (cur && cur.precise) return pv;               // 精确版已上屏, 不拿近似版覆盖
+    const blob = await FMT.imageDataToBlob(pv, 'image/png');
+    applyShown(img, raw, { url: URL.createObjectURL(blob), width: pv.width, height: pv.height, precise: false, hasMeta: false });
+    stamp('preview', pv.width + 'x' + pv.height + ' S=' + pv.scale.toFixed(2) + ' 源=' + (from || '?') + (pv.denoised ? ' 降噪' : ''));
+    return pv;
+  }
+
+  /** 网络链: 原尺寸 avif (451KB) → webp 有损 (337KB) → 页面缩略图 */
+  async function fetchPreviewSource(img, raw, orig, mk) {
+    for (const ext of ['avif', 'webp']) {
+      if (ext === 'avif' && avifBroken) continue;      // 本页已知解不了就省掉这 451KB
+      const u = fastUrlFor(orig, mk.w, mk.h, cfg.tile || undefined, ext);
+      if (!u) continue;
+      const fr = await fetchImg(u, null, {});
+      if (!fr.ok || !fr.bytes || !fr.bytes.length) { stamp('preview', ext + ':' + (fr.error || 'empty')); continue; }
+      try { await FMT.blobToImageData(new Blob([fr.bytes], { type: fr.mime || 'image/' + ext })); }
+      catch (e) { stamp('preview', ext + ':decode'); if (ext === 'avif') avifBroken = true; continue; }
+      return { bytes: fr.bytes, from: ext + ' ' + Math.round(fr.bytes.length / 1024) + 'KB' };
+    }
+    /* 最后退路: 页面上那张 (糊, 但已经下过) */
+    const tu = /^https?:/i.test(raw) && /discord(app)?\.(net|com)/i.test(raw) ? raw : '';
+    if (!tu) return null;
+    const fr = await fetchImg(tu, null, {});
+    if (!fr.ok || !fr.bytes || !fr.bytes.length) { stamp('preview', 'fetch:' + (fr.error || '?')); return null; }
+    return { bytes: fr.bytes, from: 'page ' + Math.round(fr.bytes.length / 1024) + 'KB' };
+  }
+
   async function runDecode(job) {
     const { img, raw, orig } = job;
+    /* 【原图只在下载时拉】列表里做的是: 本地字节 → 原尺寸 avif, 都不是“原图下载”。
+     * 视口外的图一行字节都不拉, 标 lazy 等它滚进来。 */
+    if (job.dist > 0) {
+      img.dataset.moeScan = 'lazy';
+      img.dataset.moeScanSrc = raw;
+      return;
+    }
+    let shown = false;
+    if (cfg.previewDecode !== false) {
+      try { shown = await decodeFast(img, raw, orig); } catch (e) { stamp('preview', 'err:' + (e && e.message)); }
+    }
+    if (shown) { stamp('last', 'shown'); return; }
+    /* 解不出还原图 (非喵图 / 无标记 / 网络失败) → 走精确链 */
     let r;
     try { r = await decodeUrl(orig); }
     catch (e) {
@@ -568,6 +790,23 @@
         img.dataset.moeScan = 'bad-salt';
         tagAvatar(img, 'bad-salt', false);
       } else if (r.status === 'fetch-fail') {
+        /* 【立刻重签重试一次】超时/403 先别进退避 —— 退避最短也要 2s, 而一次重签往往就成。
+         * 只对「还没重签过」的图做, 避免抖动图无限重试。 */
+        const fresh = resignUrl(img, orig);
+        let r2 = null;
+        if (fresh) {
+          const key2 = attachKey(orig);
+          cache.delete(key2);
+          prefilterCache.delete(fresh);
+          try { r2 = await decodeUrl(fresh, false, true); } catch (e) { r2 = null; }
+          if (r2 && r2.status === 'decoded' && r2.blob) {
+            stamp('resign', 'ok');
+            failCount.delete(key2);
+            applyDecoded(img, raw, r2);
+            return;
+          }
+          stamp('resign', 'fail:' + ((r2 && r2.error) || (r2 && r2.status) || '?').toString().slice(0, 60));
+        }
         /* 【退避重试】一次失败就永不再试是旧 bug; 但每轮都硬撞也是白烧带宽 (签名过期的图会一直 403)。
          * 连续失败按 2s→4s→8s… 最多 60s 退避, 成功即清零。 */
         const k = attachKey(orig);
@@ -627,9 +866,10 @@
       if (!raw) continue;
       if (img.dataset.moeScan === 'decoded') {
         if (img.dataset.moeUrl === img.getAttribute('src')) continue;  // 已接管, 未被覆盖
-        // 被 Discord 重渲染覆盖 → 落回下面流程, swapIfKnown 用 decodedSync 立刻夺回
+        // 被 Discord 重渲染覆盖 → 落回下面流程, swapIfKnown 用 shownSync 立刻夺回
       } else if (img.dataset.moeScan && img.dataset.moeScanSrc === raw) {
-        continue;   // src 没变就不再审视 (Discord 会复用 img 元素)
+        /* lazy = 按需模式下「不在视口、还没动手」的图, 不能当已处理跳掉 */
+        if (img.dataset.moeScan !== 'lazy') continue;
       }
       if (!isAttachment(raw) && !DEV_ANY_IMAGE) {
         img.dataset.moeScan = 'skip'; img.dataset.moeScanSrc = raw; skip++; continue;
@@ -1632,6 +1872,8 @@
     }
     if (!img || img.dataset.moeZoom === '1') return;
     img.dataset.moeZoom = '1';
+    /* 【点开大图】把已知的还原图同步换上去 (不在这里拉原图 —— 原图只在下载时拉) */
+    swapIfKnown(img);
     // 已解码的大图: 把 Discord 按混淆图尺寸写的框校回真实比例
     const dim = (img.dataset.moeDim || '').split('x');
     if (dim.length === 2) fitModal(img, +dim[0], +dim[1]);
@@ -2430,7 +2672,7 @@
    * -------------------------------------------------- */
   async function syncCfg() {
     Object.assign(cfg, await storageGet());
-    stamp('cfg', 'en=' + cfg.enabled + ' auto=' + cfg.autoDecode + ' badge=' + cfg.badge + ' T=' + (cfg.tile || 'auto') + ' salt=' + (cfg.salt ? 'yes' : 'no'));
+    stamp('cfg', 'en=' + cfg.enabled + ' auto=' + cfg.autoDecode + ' badge=' + cfg.badge + ' 还原=' + (cfg.previewDecode !== false ? 'on' : 'off') + ' T=' + (cfg.tile || 'auto') + ' salt=' + (cfg.salt ? 'yes' : 'no'));
     window.postMessage({ __moe: 1, cfg: { enabled: cfg.enabled, tile: cfg.tile, salt: cfg.salt, maxDim: cfg.maxDim, skipAnimated: cfg.skipAnimated, nsfwOnly: cfg.nsfwOnly, nsfwThreshold: cfg.nsfwThreshold, reviewMode: cfg.reviewMode } }, '*');
   }
   function loop() {

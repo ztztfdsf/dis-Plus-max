@@ -56,6 +56,8 @@
     <h2>⚙️ 上传与显示</h2>
     <div class="row"><div><div class="lbl">上传图片自动混淆</div><div class="desc">发送的图片会被打乱加密，Discord 与其他人看到的是乱块拼图</div></div><input type="checkbox" id="cfg-enabled"></div>
     <div class="row"><div><div class="lbl">自动解码消息里的喵图</div><div class="desc">聊天流中自动检测并还原为原图显示（含别人的喵图）</div></div><input type="checkbox" id="cfg-autoDecode"></div>
+    <div class="row"><div><div class="lbl">自动还原（视觉无损）</div><div class="desc">图进视口后就地还原：先读本地已有字节（blob / 浏览器缓存，0 下载）立刻出画面，不够清再去 CDN 要一张原尺寸 avif（约 450KB/张）换成视觉无损版。逐像素完整无损的原图只在【下载】时才拉。关掉 = 完全不自动还原。</div></div><input type="checkbox" id="cfg-previewDecode"></div>
+    <div class="row"><div><div class="lbl">快速还原降噪</div><div class="desc">开（默认）= 用阈值 3×3 平均抹掉 webp 有损留下的彩点噪点，误差不升反降；关 = 保留原始逆置换像素</div></div><input type="checkbox" id="cfg-previewDenoise"></div>
     <div class="row"><div><div class="lbl">显示角标</div><div class="desc">混淆/已解码的图左上角显示小标记；输入框预览图右上角有 ✕ 可取消单张混淆</div></div><input type="checkbox" id="cfg-badge"></div>
   </div>
 

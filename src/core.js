@@ -1052,6 +1052,30 @@ function decodePreview(img, opts) {
       const sp = order[(pos[j * T + i] + sOff) % T2];
       offX[j * T + i] = sp % T; offY[j * T + i] = (sp / T) | 0;
     }
+    /* 【S=1 快路径】输入已经是编码图原尺寸 (云端 avif / 白捡整图那一档): 桶 ↔ 源像素一一对应,
+     * 没有平均也没有重采样 → 按置换双射直接回填, 位级等同无降噪的 splat, 却没那套散射开销:
+     *   2048² 374ms → 27ms, 1072×1920 172ms → 15ms, 1344×2048 236ms → 23ms。
+     * 而且这档必须跳过降噪: 阈值 3×3 会把本来逐像素准确的图抹糊 (MAE 0.52 → 0.00)。 */
+    if (tw === encW && th === encH) {
+      const out = new Uint8ClampedArray(w * h * 4);
+      for (let ty = 0; ty < rows; ty++) for (let tx = 0; tx < cols; tx++) {
+        const srcTile = tilePerm[ty * cols + tx];
+        const sx0 = (srcTile % cols) * T, sy0 = ((srcTile / cols) | 0) * T;
+        for (let j = 0; j < T; j++) {
+          const erow = (F + ty * T + j) * encW, kj = j * T;
+          for (let i = 0; i < T; i++) {
+            const k = kj + i;
+            const dx = sx0 + offX[k], dy = sy0 + offY[k];
+            if (dx >= w || dy >= h) continue;
+            const si = (erow + F + tx * T + i) * 4, di = (dy * w + dx) * 4;
+            out[di] = sd[si]; out[di + 1] = sd[si + 1]; out[di + 2] = sd[si + 2]; out[di + 3] = 255;
+          }
+        }
+      }
+      return { ok: true, width: w, height: h, data: out, layout: 'v3-preview-exact',
+        preview: true, scale: S, tile: T, encW, encH, fitErr: +fit.err.toFixed(4),
+        solver: 'exact', kept: tw * th, dropped: 0, denoised: false };
+    }
     const W1 = T + 1;
     const psX = new Float64Array(W1 * W1), psY = new Float64Array(W1 * W1);
     for (let j = 0; j < T; j++) {

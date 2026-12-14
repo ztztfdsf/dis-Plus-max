@@ -1028,11 +1028,187 @@ function decodePreview(img, opts) {
 
   /* 输出分辨率 = 缩略图能提供的最高原图分辨率 (再高只是插值空气) */
   const S = encW / tw;                                   // 编码图 → 缩略图 的缩小倍数
+  const sd = img.data, sw = tw, sh = th;
+
+  /* 【源簇质心 splat】旧算法在【编码坐标】里采样缩略图。但一个缩略图像素的含义是
+   * 「某个 tile 内一段 Hilbert 曲线上的若干原图像素」的均值 —— 它在缩略图上的位置不代表
+   * 它在原图上的位置(整块 tile 被洗走了)。在缩略图上取双线性, 等于把两个"其实属于原图
+   * 完全不同位置"的桶混在一起 → 构型被抹平, S 越大越糊。
+   * 正确做法: 反过来 —— 每个缩略图像素的值放到它覆盖的那簇原图像素的【质心】上,
+   * 跨 tile / 蹭到 12px 定位框的桶直接丢弃(它们的均值没有单一空间位置), 空洞最后补。
+   * 实测(统一口径, 真值=同分辨率下原图; area/tri/lanczos2/3/mitchell 各降采样核同向):
+   *   664×424 高细节 S=2.98: 旧 MAE 12.51 / SSIM .641 → splat 8.25 / .816
+   *   1024×768 线稿   S=3.00: 旧  4.12 / .821       → splat 3.09 / .872 (+平滑 .909)
+   *   1024×768 渐变   S=3.00: 旧  1.06 / .940       → splat 0.25 / .996
+   *   1200×900 照片   S=3.24: 旧  4.15 / .816       → splat 2.51 / .907
+   * 耗时与旧算法同档(10~20ms): tile 内偏移表 + 二维前缀和 → 每个桶 O(1)。 */
+  const mode = opts.solver === 'naive' ? 'naive' : 'splat';
+  const sparse = { kept: 0, total: 0 };
+  if (mode === 'splat') {
+    const T2 = T * T;
+    const gridW = cols * T, gridH = rows * T;
+    const offX = new Int16Array(T2), offY = new Int16Array(T2);
+    for (let j = 0; j < T; j++) for (let i = 0; i < T; i++) {
+      const sp = order[(pos[j * T + i] + sOff) % T2];
+      offX[j * T + i] = sp % T; offY[j * T + i] = (sp / T) | 0;
+    }
+    const W1 = T + 1;
+    const psX = new Float64Array(W1 * W1), psY = new Float64Array(W1 * W1);
+    for (let j = 0; j < T; j++) {
+      let rx = 0, ry = 0;
+      for (let i = 0; i < T; i++) {
+        rx += offX[j * T + i]; ry += offY[j * T + i];
+        psX[(j + 1) * W1 + (i + 1)] = psX[j * W1 + (i + 1)] + rx;
+        psY[(j + 1) * W1 + (i + 1)] = psY[j * W1 + (i + 1)] + ry;
+      }
+    }
+    const rect = (ps, i0, i1, j0, j1) => ps[j1 * W1 + i1] - ps[j0 * W1 + i1] - ps[j1 * W1 + i0] + ps[j0 * W1 + i0];
+    const ow = Math.max(1, Math.min(w, Math.round(w / S)));
+    const oh = Math.max(1, Math.min(h, Math.round(h / S)));
+    const Sx = w / ow, Sy = h / oh;
+    const cw = encW / tw, ch = encH / th;
+    const acc = new Float32Array(ow * oh * 3), wsum = new Float32Array(ow * oh);
+    let kept = 0, dropped = 0;
+    for (let v = 0; v < th; v++) {
+      const y0 = Math.ceil(v * ch - F), y1 = Math.ceil((v + 1) * ch - F);
+      for (let u = 0; u < tw; u++) {
+        const x0 = Math.ceil(u * cw - F), x1 = Math.ceil((u + 1) * cw - F);
+        if (x0 < 0 || y0 < 0 || x1 > gridW || y1 > gridH || x1 <= x0 || y1 <= y0) { dropped++; continue; }
+        const t0x = (x0 / T) | 0, t0y = (y0 / T) | 0;
+        if (((x1 - 1) / T | 0) !== t0x || ((y1 - 1) / T | 0) !== t0y) { dropped++; continue; }
+        const srcTile = tilePerm[t0y * cols + t0x];
+        const i0 = x0 - t0x * T, i1 = x1 - t0x * T, j0 = y0 - t0y * T, j1 = y1 - t0y * T;
+        const n = (i1 - i0) * (j1 - j0);
+        const cx = rect(psX, i0, i1, j0, j1) / n + (srcTile % cols) * T;
+        const cy = rect(psY, i0, i1, j0, j1) / n + ((srcTile / cols) | 0) * T;
+        kept++;
+        const iT = (v * tw + u) * 4;
+        const gx = (cx + 0.5) / Sx - 0.5, gy = (cy + 0.5) / Sy - 0.5;
+        const bx = Math.floor(gx), by = Math.floor(gy);
+        const ax = gx - bx, ay = gy - by;
+        for (let k = 0; k < 4; k++) {
+          const px = bx + (k & 1), py = by + (k >> 1);
+          if (px < 0 || py < 0 || px >= ow || py >= oh) continue;
+          const ww = (k & 1 ? ax : 1 - ax) * (k >> 1 ? ay : 1 - ay);
+          if (ww <= 0) continue;
+          const kk = py * ow + px;
+          acc[kk * 3] += sd[iT] * ww; acc[kk * 3 + 1] += sd[iT + 1] * ww; acc[kk * 3 + 2] += sd[iT + 2] * ww;
+          wsum[kk] += ww;
+        }
+      }
+    }
+    const filled = new Float32Array(ow * oh * 3), ok = new Uint8Array(ow * oh);
+    let holes = 0;
+    for (let k = 0; k < ow * oh; k++) {
+      if (wsum[k] > 1e-6) { filled[k * 3] = acc[k * 3] / wsum[k]; filled[k * 3 + 1] = acc[k * 3 + 1] / wsum[k]; filled[k * 3 + 2] = acc[k * 3 + 2] / wsum[k]; ok[k] = 1; }
+      else holes++;
+    }
+    /* 空洞(被丢弃的污染桶留下的洞)用已知邻居一圈圈填 */
+    for (let pass = 0; pass < 6 && holes; pass++) {
+      const nf = new Float32Array(filled), nk = new Uint8Array(ok);
+      let left = 0;
+      for (let y = 0; y < oh; y++) for (let x = 0; x < ow; x++) {
+        const k = y * ow + x;
+        if (ok[k]) continue;
+        let s0 = 0, s1 = 0, s2 = 0, n = 0;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const yy = y + dy, xx = x + dx;
+          if (yy < 0 || xx < 0 || yy >= oh || xx >= ow) continue;
+          const kk = yy * ow + xx;
+          if (!ok[kk]) continue;
+          s0 += filled[kk * 3]; s1 += filled[kk * 3 + 1]; s2 += filled[kk * 3 + 2]; n++;
+        }
+        if (n) { nf[k * 3] = s0 / n; nf[k * 3 + 1] = s1 / n; nf[k * 3 + 2] = s2 / n; nk[k] = 1; } else left++;
+      }
+      filled.set(nf); ok.set(nk); holes = left;
+    }
+    /* 【第二分量: 真实足迹面积 splat】上面第一分量把每个桶当成"一个点"(质心) + 各向同性
+     * 双线性核 —— 那只是桶真实足迹(Hilbert 曲线上一段, 面积 S², 在输出栅格上横跨 1~4 格)的
+     * 一阶矩近似, 误差表现为【定向的模糊】。这一分量让桶内每个源像素把桶值摊在自己那一格上,
+     * 误差变成【随机的落格混叠】。两者误差不相关 → 按 α 混合: 模糊降一半, 落格噪声只涨一点。
+     * 实测(缩略图=lanczos 缩到宽 498, 真值=原图 area 缩到输出尺寸, α=0.32):
+     *   2048² S=4.16  SSIM .8389→.8560  MAE 5.91→5.75
+     *   1344×2048     SSIM .8691→.8831  MAE 2.84→2.76
+     *   2048²(2)      SSIM .8621→.8772  MAE 4.14→4.04
+     *   664×424 高细节 SSIM .7970→.8081
+     * 代价: 2048² 约 +40ms(逐源像素一遍, 预计算桶纯净掩码)。S<1.15 时直接跳过(那是恒等档)。
+     * 已实测否决: 前置去噪/中值、后置锐化、精确逆置换 gather、Aᵀ 反投影、Landweber 反解、
+     * 亚像素相位搜索、NLM/BM3D 后处理、按内容自适应选 α —— 全部更差, 见 docs/预览还原算法.md */
+    const mixA = opts.mix == null ? 0.32 : Math.max(0, Math.min(1, +opts.mix));
+    if (mixA > 0 && S > 1.15) {
+      const nT = cols * rows;
+      const invPermS = new Int32Array(nT);
+      for (let d2 = 0; d2 < nT; d2++) invPermS[tilePerm[d2]] = d2;     // 源 tile → 目的 tile
+      const fx = new Float32Array(T2), fy = new Float32Array(T2);       // 桶内偏移换算成桶坐标的小数
+      const invCwF = 1 / cw, invChF = 1 / ch;
+      for (let j = 0; j < T; j++) for (let i = 0; i < T; i++) {
+        const sp2 = order[subInv[pos[j * T + i]]];
+        fx[j * T + i] = (sp2 % T) * invCwF; fy[j * T + i] = ((sp2 / T) | 0) * invChF;
+      }
+      /* 桶纯净掩码: 桶的编码覆盖框必须完整落在 data 区且不跨 tile */
+      const keep = new Uint8Array(tw * th);
+      for (let v = 0; v < th; v++) for (let u = 0; u < tw; u++) {
+        const qx = u * cw, qy = v * ch, qx1 = qx + cw, qy1 = qy + ch;
+        keep[v * tw + u] = (qx >= F && qy >= F && qx1 <= F + gridW + 1e-6 && qy1 <= F + gridH + 1e-6 &&
+          ((qx1 - 1e-6) / T | 0) === (qx / T | 0) && ((qy1 - 1e-6) / T | 0) === (qy / T | 0)) ? 1 : 0;
+      }
+      const acc2 = new Float32Array(ow * oh * 3), cnt2 = new Uint16Array(ow * oh);
+      const invSx = 1 / Sx, invSy = 1 / Sy;
+      const oxTab = new Int32Array(T), oyTab = new Int32Array(T);
+      for (let ty = 0; ty < rows; ty++) for (let tx = 0; tx < cols; tx++) {
+        const d2 = invPermS[ty * cols + tx];
+        const bxu = ((d2 % cols) * T + F) * invCwF, byv = (((d2 / cols) | 0) * T + F) * invChF;
+        const bx2 = tx * T, by2 = ty * T;
+        for (let i = 0; i < T; i++) oxTab[i] = bx2 + i < gridW ? Math.min(ow - 1, (bx2 + i + 0.5) * invSx | 0) : -1;
+        for (let j = 0; j < T; j++) oyTab[j] = Math.min(oh - 1, (by2 + j + 0.5) * invSy | 0);
+        for (let j = 0; j < T; j++) {
+          const row2 = oyTab[j] * ow, k2 = j * T;
+          for (let i = 0; i < T; i++) {
+            const ox2 = oxTab[i];
+            if (ox2 < 0) continue;
+            const b2 = k2 + i;
+            const bu = (bxu + fx[b2]) | 0, bv = (byv + fy[b2]) | 0;
+            const bb = bv * tw + bu;
+            if (!keep[bb]) continue;
+            const kk2 = row2 + ox2, iT2 = bb * 4;
+            acc2[kk2 * 3] += sd[iT2]; acc2[kk2 * 3 + 1] += sd[iT2 + 1]; acc2[kk2 * 3 + 2] += sd[iT2 + 2];
+            cnt2[kk2]++;
+          }
+        }
+      }
+      const keepA = 1 - mixA;
+      for (let k = 0; k < ow * oh; k++) {
+        const c2 = cnt2[k];
+        if (!c2) continue;                              // 足迹没覆盖到 → 保持第一分量
+        filled[k * 3] = filled[k * 3] * keepA + (acc2[k * 3] / c2) * mixA;
+        filled[k * 3 + 1] = filled[k * 3 + 1] * keepA + (acc2[k * 3 + 1] / c2) * mixA;
+        filled[k * 3 + 2] = filled[k * 3 + 2] * keepA + (acc2[k * 3 + 2] / c2) * mixA;
+      }
+    }
+
+    const raw = new Uint8ClampedArray(ow * oh * 4);
+    for (let k = 0; k < ow * oh; k++) {
+      raw[k * 4] = filled[k * 3]; raw[k * 4 + 1] = filled[k * 3 + 1]; raw[k * 4 + 2] = filled[k * 3 + 2]; raw[k * 4 + 3] = 255;
+    }
+    sparse.kept = kept; sparse.total = tw * th;
+    /* 兜底: 丢弃的桶太多(缩略图特别小/尺寸异常)时质心覆盖太稀, 退回双线性更稳 */
+    if (kept * 3 < tw * th) return naivePath();
+    /* 去丢弃桶留下的零星噪点: 阈值 3×3 平均 (偏差 > 阈值 判为真边缘, 保留不抹) */
+    const dn = opts.denoise === false ? raw : previewDenoise({ width: ow, height: oh, data: raw }, opts.denoiseThr || 18).data;
+    return {
+      ok: true, width: ow, height: oh, data: dn, layout: 'v3-preview-splat',
+      preview: true, scale: S, tile: T, encW, encH, fitErr: +fit.err.toFixed(4),
+      solver: 'splat', kept, dropped, denoised: opts.denoise !== false,
+    };
+  }
+
+  /* ---------- naive 退路: 双线性逆采样 (旧实现) ---------- */
+  return naivePath();
+  function naivePath() {
   const outW = Math.max(1, Math.min(w, Math.round(w / S)));
   const outH = Math.max(1, Math.min(h, Math.round(h / S)));
   const stepX = w / outW, stepY = h / outH;
   const out = new Uint8ClampedArray(outW * outH * 4);
-  const sd = img.data, sw = tw, sh = th;
 
   /* 双线性采样 (坐标已换算到缩略图空间; 越界钳边) */
   function sample(fx, fy) {
@@ -1080,8 +1256,9 @@ function decodePreview(img, opts) {
   return {
     ok: true, width: outW, height: outH, data: den, layout: 'v3-preview',
     preview: true, scale: S, tile: T, encW, encH, fitErr: +fit.err.toFixed(4),
-    denoised: opts.denoise !== false,
+    solver: 'naive', denoised: opts.denoise !== false,
   };
+  }
 }
 
 /* ---------- 预览图降噪: 阈值 3×3 平均 ----------
@@ -1124,7 +1301,7 @@ const API = {
   encodeImage, decodeImage, decodePreview, previewDenoise, detectMeta, readMeta,
   encodeImageV3, decodeImageV3, readMetaV3, writeMetaV3,
   probeMagic, detectFrame,
-  makePRNG, saltTail, fnv1a, shufflePerm, hilbertOrder, v3TileSize,
+  makePRNG, saltTail, fnv1a, shufflePerm, hilbertOrder, v3TileSize, v3Seed, v3TilePerm, V3_SHIFT,
   encodePngFast, encodePngStore, isPng, crc32,
   pngAddMarker, pngReadMarker, pngMarkerPayload,
   pngGetTextChunks, pngPutTextChunks, pngReadMetaChunks, pngRestoreTextChunks,

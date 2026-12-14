@@ -263,8 +263,39 @@
     }
     return null;
   }
+  /* 【指纹懒算】登记时不再整图解一次算指纹 (内容脚本已经解过一次):
+   * 有内容键 ck 时靠 ck 精确匹配结论; 只有无 ck 的旧路径才需要真去解像素算指纹。 */
+  function fpFromDecisions(ck) {
+    if (!ck) return null;
+    for (const d of decisions) if (d.ck && d.ck === ck && d.fp) return d.fp;
+    return null;
+  }
+  async function ensureFp(item) {
+    if (item.fp) return item.fp;
+    const known = fpFromDecisions(item.ck);
+    if (known) { item.fp = known; return known; }
+    try {
+      const img = item.imgData || await FMT.blobToImageData(new Blob([item.u8], { type: item.mime }));
+      item.imgData = img;
+      item.fp = Core.perceptualTag(img);
+    } catch (e) {}
+    return item.fp;
+  }
+  async function resolveDecision(item) {
+    let d = decisionFor(item);
+    if (d) return d;
+    if (!item.fp) {
+      const known = fpFromDecisions(item.ck);
+      if (known) { item.fp = known; d = decisionFor(item); }
+      else if (decisions.some((x) => !x.ck && x.fp)) { await ensureFp(item); d = decisionFor(item); }
+    }
+    return d;
+  }
+  /* 配置签名: 翻转缓存只在同一套参数下有效 (换盐/换 tile/maxDim 就重编) */
+  function cfgSig() { return (cfg.tile || 0) + '|' + (cfg.salt || '') + '|' + (cfg.maxDim || 0); }
   /* 【预编码·挂起】结论一到就先把编码 body 做好挂在 item 上 (不放行);
-   * 手动翻转 → 重编 (纯本地零流量); 超时没结论 → 现场审查先编一版占位。
+   * 自动结论到达 (decisions 同步) 也立即开编, 手动翻转 → 重编 (纯本地零流量);
+   * 超时没结论 → 现场审查先编一版占位。
    * 放行统一走 send-intent (Enter/按钮/POST) 与 45s TTL。 */
   function preencode(item) {
     if (item.state !== 'held') return;
@@ -274,7 +305,7 @@
     item.encoding = true;
     item.prePromise = (async () => {
       try {
-        const d = decisionFor(item);
+        const d = await resolveDecision(item);
         const act = d
           ? { obfuscate: !!d.obfuscate, score: d.score == null ? null : d.score, source: 'pre:' + (d.manual ? 'manual' : 'auto') }
           : null;
@@ -288,27 +319,36 @@
     })();
     return item.prePromise;
   }
-  /* releaseOne 的编码体抽取成可复用函数: 结论 → body (或 null=原图) */
+  /* releaseOne / preencode 的编码体: 结论 → body (null=原图直通; Uint8Array=混淆 PNG) */
   async function encodeInto(item, act, gen) {
     const g = gen == null ? (item.gen || 0) : gen;
     let body = null;
-    /* 【复用已解码数据】登记阶段已经为了算指纹把这张图解过一次 (blobToImageData),
-     * 这里再解一次等于同一张图开销翻倍 —— 主流尺寸下就是上传"特别慢"的来源。 */
-    const img = item.imgData || await FMT.blobToImageData(new Blob([item.u8], { type: item.mime }));
-    if (act.obfuscate && !Core.detectMeta(img, cfg.salt)) {
-      const t0 = Date.now();
-      const src = cfg.maxDim > 0 ? FMT.resizeImageData(img, cfg.maxDim) : img;
-      const enc = Core.encodeImage(src, { tile: cfg.tile || undefined, salt: cfg.salt });
-      let chunks = null;
-      try { chunks = Core.pngGetTextChunks(item.u8); } catch (e) {}
-      const blob = await FMT.encodedToBlob(enc, chunks);
-      body = await blob.arrayBuffer();
-      rec({ ev: 'encode', id: item.id, in: item.u8.length, out: body.byteLength, ms: Date.now() - t0 });
+    if (act.obfuscate) {
+      /* 【翻转缓存】同一套配置下同一结论只编一次: ✕→○→✕ 来回翻直接复用上次的字节 */
+      const sig = cfgSig();
+      if (item.cache && item.cache.sig === sig) {
+        body = item.cache.body;
+        rec({ ev: 'encode-cached', id: item.id, out: body ? body.length : 0 });
+      } else {
+        /* 复用已解像素 (ensureFp/超时路径可能留过); 没有才解一次 */
+        const img = item.imgData || await FMT.blobToImageData(new Blob([item.u8], { type: item.mime }));
+        if (!Core.detectMeta(img, cfg.salt)) {
+          const t0 = Date.now();
+          const src = cfg.maxDim > 0 ? FMT.resizeImageData(img, cfg.maxDim) : img;
+          const enc = Core.encodeImage(src, { tile: cfg.tile || undefined, salt: cfg.salt });
+          let chunks = null;
+          try { chunks = Core.pngGetTextChunks(item.u8); } catch (e) {}
+          body = await FMT.encodedBytes(enc, chunks);
+          rec({ ev: 'encode', id: item.id, in: item.u8.length, out: body.length, ms: Date.now() - t0 });
+        }
+        item.cache = { sig, body };       // body=null 也记 (已是喵图 / 无需替换)
+      }
     }
     if (g !== (item.gen || 0)) return null;      // 期间翻转了 → 这一份作废
-    item.preBody = body;        // null = 原图直通; ArrayBuffer = 混淆体
+    item.preBody = body;        // null = 原图直通; Uint8Array = 混淆体
     item.preAct = act;
     item.preDone = true;        // 编码结论已出 (原图也是结论, 别让超时路径再跑一遍)
+    item.imgData = null;        // 像素只在编码时用一次; 翻转靠 cache, 挂起期间不再留 16MB 像素数组
     return body;
   }
 
@@ -413,11 +453,10 @@
           const enc = Core.encodeImage(src, { tile: cfg.tile || undefined, salt: cfg.salt });
           let chunks = null;
           try { chunks = Core.pngGetTextChunks(item.u8); } catch (e) {}
-          const blob = await FMT.encodedToBlob(enc, chunks);
-          body = await blob.arrayBuffer();
+          body = await FMT.encodedBytes(enc, chunks);
           label = '混淆图';
-          rec({ ev: 'release-encode', id: item.id, in: item.u8.length, out: body.byteLength, dim: enc.width + 'x' + enc.height, ms: Date.now() - t0 });
-          log({ ev: 'encoded', name: 'upload', origSize: item.u8.length, newSize: body.byteLength, w: enc.width, h: enc.height });
+          rec({ ev: 'release-encode', id: item.id, in: item.u8.length, out: body.length, dim: enc.width + 'x' + enc.height, ms: Date.now() - t0 });
+          log({ ev: 'encoded', name: 'upload', origSize: item.u8.length, newSize: body.length, w: enc.width, h: enc.height });
         }
       }
     } catch (e) {
@@ -658,14 +697,10 @@
             if (cfg.skipAnimated) { placeholder.state = 'aborted'; settleReg(placeholder); log({ ev: 'skipped', name: 'upload', msg: '动画图原样发送' }); return origSend.apply(self, args); }
           }
           const realMime = mime === 'image/webp-animated' ? 'image/webp' : mime;
-          // 算指纹 + 内容键 (给结论匹配用); 失败也不影响挂起
+          // 只算字节级内容键; 整图解码/指纹推迟到真要编码或指纹匹配时 (内容脚本已经解过一次, 这里不再重复)
           let fp = null, ck = '';
           try { ck = Core.contentKey(u8); } catch (e) {}
-          try {
-            const im = await FMT.blobToImageData(new Blob([u8], { type: realMime }));
-            placeholder.imgData = im;          // 缓存解码结果, 编码阶段不再重复解码
-            fp = Core.perceptualTag(im);
-          } catch (e) {}
+          if (ck) { try { fp = fpFromDecisions(ck); } catch (e) {} }
           dropStale();
           /* 字节/指纹就绪 → 原地升级占位项 (不新建, 保持引用不变) */
           placeholder.u8 = u8;
@@ -767,6 +802,23 @@
     };
   }
 
+  /** 手动翻转命中这笔挂起上传 → 作废旧结论并按其重编 (纯本地) */
+  function applyFlip(h, flip) {
+    const hit = () => {
+      if (h.state !== 'held') return;
+      h.preBody = null; h.preAct = null; h.preDone = false;   // 旧编码作废
+      preencode(h);          // 期间还在飞的旧编码由 gen 代号作废, 不会写回
+    };
+    if (flip.ck && h.ck === flip.ck) { rec({ ev: 'flip-reencode', id: h.id }); hit(); return; }
+    if (!flip.ck && flip.fp) {
+      ensureFp(h).then((fp) => {
+        if (h.state === 'held' && fp && Core.tagMatches && Core.tagMatches(fp, flip.fp)) {
+          rec({ ev: 'flip-reencode', id: h.id }); hit();
+        }
+      });
+    }
+  }
+
   /* ---------- 输入框预览角标用: 追踪用户选的文件 ---------- */
   function trackFile(f) {
     try {
@@ -825,13 +877,17 @@
         if (flip && (flip.ck || flip.fp)) {
           for (const h of held) {
             if (h.state !== 'held') continue;
-            const hit = (flip.ck && h.ck === flip.ck) ||
-                        (!flip.ck && flip.fp && h.fp && Core.tagMatches && Core.tagMatches(h.fp, flip.fp));
-            if (!hit) continue;
-            h.preBody = null; h.preAct = null; h.preDone = false;   // 旧编码作废
-            preencode(h);          // 期间还在飞的旧编码由 gen 代号作废, 不会写回
-            rec({ ev: 'flip-reencode', id: h.id });
+            applyFlip(h, flip);
           }
+        }
+        /* 【自动结论也触发预编码】以前只有手动翻转会重编: 内容脚本的自动结论到了之后
+         * 没人启动预编码 → 3s 内按 Enter 只能现场审查+编码 (发送卡 ~0.8s) 或等超时。
+         * 现在结论一落地就开编 (按发送零等待), 结论与已编内容不一致时也重编。 */
+        for (const h of held) {
+          if (h.state !== 'held' || h.encoding) continue;
+          const d = decisionFor(h);
+          if (d) { if (!h.preDone || (h.preAct && !!h.preAct.obfuscate !== !!d.obfuscate)) preencode(h); }
+          else if (!h.preDone && !h.fp && decisions.some((x) => !x.ck && x.fp)) preencode(h);   // 指纹匹配路径: 让 preencode 懒算 fp 再比
         }
         rec({
           ev: 'decisions-sync', was: prev, now: decisions.length,

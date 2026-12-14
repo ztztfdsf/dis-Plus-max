@@ -257,17 +257,21 @@ function encodeImageV3(img, opts) {
   const src = img.data;
 
   // 1) 镜像补边到 gridW×gridH
-  const padded = new Uint8ClampedArray(gridW * gridH * 4);
-  const mx = new Int32Array(gridW), my = new Int32Array(gridH);
-  const mirror = (v, n) => { if (n === 1) return 0; const p = 2 * n - 2; let m = ((v % p) + p) % p; return m < n ? m : p - m; };
-  for (let x = 0; x < gridW; x++) mx[x] = mirror(x, w);
-  for (let y = 0; y < gridH; y++) my[y] = mirror(y, h);
-  for (let y = 0; y < gridH; y++) {
-    const sr = my[y] * w;
-    for (let x = 0; x < gridW; x++) {
-      const s = (sr + mx[x]) * 4, t = (y * gridW + x) * 4;
-      padded[t] = src[s]; padded[t + 1] = src[s + 1];
-      padded[t + 2] = src[s + 2]; padded[t + 3] = src[s + 3];
+  // 尺寸正好是 tile 整数倍时(2048²/T=256 等)无需补边 → 直接用源像素, 省一整份网格副本(16MB)
+  let padded = src;
+  if (gridW !== w || gridH !== h) {
+    padded = new Uint8ClampedArray(gridW * gridH * 4);
+    const mx = new Int32Array(gridW), my = new Int32Array(gridH);
+    const mirror = (v, n) => { if (n === 1) return 0; const p = 2 * n - 2; let m = ((v % p) + p) % p; return m < n ? m : p - m; };
+    for (let x = 0; x < gridW; x++) mx[x] = mirror(x, w);
+    for (let y = 0; y < gridH; y++) my[y] = mirror(y, h);
+    for (let y = 0; y < gridH; y++) {
+      const sr = my[y] * w;
+      for (let x = 0; x < gridW; x++) {
+        const s = (sr + mx[x]) * 4, t = (y * gridW + x) * 4;
+        padded[t] = src[s]; padded[t + 1] = src[s + 1];
+        padded[t + 2] = src[s + 2]; padded[t + 3] = src[s + 3];
+      }
     }
   }
 
@@ -522,30 +526,41 @@ function encodePngFast(im) {
     return Promise.reject(new Error('no-Blob'));
   }
   const w = im.width | 0, h = im.height | 0;
-  let stream;
+  const raw = pngFilterSub(im);
+  function collect(stream) {
+    const reader = stream.getReader();
+    const parts = [];
+    let total = 0;
+    function pump() {
+      return reader.read().then((r) => {
+        if (r.done) {
+          const idat = new Uint8Array(total);
+          let o = 0;
+          for (const p of parts) { idat.set(p, o); o += p.length; }
+          return assemblePng(w, h, idat);
+        }
+        parts.push(r.value);
+        total += r.value.length;
+        return pump();
+      });
+    }
+    return pump();
+  }
+  // 经 Blob 中转会整份拷贝一遍 raw (16MB); Blob 只为绕 Firefox 沙箱 realm 拒收 TypedArray
+  function viaBlob() {
+    return collect(new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate')));
+  }
+  const sandboxed = typeof window !== 'undefined' && !!window.wrappedJSObject;
+  if (sandboxed) return viaBlob();
   try {
-    // zlib 包装 (PNG 要的就是 zlib 流)
-    stream = new Blob([pngFilterSub(im)]).stream().pipeThrough(new CompressionStream('deflate'));
+    // 直接写流: 同 realm 零拷贝; 万一被拒收 (只可能发生在跨 realm 场景) → 退回 Blob 路径
+    const cs = new CompressionStream('deflate');
+    const writer = cs.writable.getWriter();
+    writer.write(raw).then(() => writer.close(), () => { try { writer.abort(); } catch (e) {} });
+    return collect(cs.readable).catch(() => viaBlob());
   } catch (e) {
-    return Promise.reject(e);
+    return viaBlob();
   }
-  const reader = stream.getReader();
-  const parts = [];
-  let total = 0;
-  function pump() {
-    return reader.read().then((r) => {
-      if (r.done) {
-        const idat = new Uint8Array(total);
-        let o = 0;
-        for (const p of parts) { idat.set(p, o); o += p.length; }
-        return assemblePng(w, h, idat);
-      }
-      parts.push(r.value);
-      total += r.value.length;
-      return pump();
-    });
-  }
-  return pump();
 }
 
 /** adler32 (zlib 流尾部校验和); 按 NMAX 分段取模 → 不溢出且快 */
@@ -637,9 +652,8 @@ function pngGetTextChunks(u8) {
   return out;
 }
 
-/** 在 IHDR 后插入 moMt chunk (含 ComfyUI workflow 等文本元数据); 返回 Uint8Array */
-function pngPutTextChunks(u8, chunks) {
-  if (!isPng(u8) || !chunks || !chunks.length) return u8;
+/** 构造 moMt 块 (含 ComfyUI workflow 等文本元数据) */
+function buildMoMtChunk(chunks) {
   const payload = JSON.stringify(chunks);
   let body;
   try { body = new TextEncoder().encode(payload); } catch (e) {
@@ -655,14 +669,25 @@ function pngPutTextChunks(u8, chunks) {
   const crc = crc32(chunk.subarray(4, 8 + len));
   chunk[8 + len] = (crc >> 24) & 255; chunk[8 + len + 1] = (crc >> 16) & 255;
   chunk[8 + len + 2] = (crc >> 8) & 255; chunk[8 + len + 3] = crc & 255;
+  return chunk;
+}
+function pngInsertChunks(u8, list) {
   const ihdrLen = (u8[8] << 24 | u8[9] << 16 | u8[10] << 8 | u8[11]) >>> 0;
   const insertAt = 8 + 12 + ihdrLen;
   if (insertAt > u8.length) return u8;
-  const out = new Uint8Array(u8.length + chunk.length);
+  let add = 0;
+  for (const c of list) add += c.length;
+  const out = new Uint8Array(u8.length + add);
   out.set(u8.subarray(0, insertAt), 0);
-  out.set(chunk, insertAt);
-  out.set(u8.subarray(insertAt), insertAt + chunk.length);
+  let o = insertAt;
+  for (const c of list) { out.set(c, o); o += c.length; }
+  out.set(u8.subarray(insertAt), o);
   return out;
+}
+/** 在 IHDR 后插入 moMt chunk (含 ComfyUI workflow 等文本元数据); 返回 Uint8Array */
+function pngPutTextChunks(u8, chunks) {
+  if (!isPng(u8) || !chunks || !chunks.length) return u8;
+  return pngInsertChunks(u8, [buildMoMtChunk(chunks)]);
 }
 
 /** 从混淆图提取元数据 (moMt → chunks) */
@@ -756,12 +781,8 @@ function isPng(u8) {
   return !!u8 && u8.length > 8 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47;
 }
 
-/** 在 IHDR 之后插入 moEg 标记块; 入参/返回 Uint8Array */
-function pngAddMarker(u8, meta) {
-  if (!isPng(u8)) return u8;
-  const ihdrLen = (u8[8] << 24 | u8[9] << 16 | u8[10] << 8 | u8[11]) >>> 0;
-  const insertAt = 8 + 12 + ihdrLen; // 签名 + (len+type+crc) + data
-  if (insertAt > u8.length) return u8;
+/** 构造 moEg 标记块 */
+function buildMoEgChunk(meta) {
   const tail = saltTail(meta && meta.salt);
   const w = (meta && meta.w) | 0, h = (meta && meta.h) | 0, B = (meta && meta.B) || 16;
   const payload = new Uint8Array([
@@ -784,11 +805,21 @@ function pngAddMarker(u8, meta) {
   const o = 8 + payload.length;
   chunk[o] = (crc >>> 24) & 255; chunk[o + 1] = (crc >>> 16) & 255;
   chunk[o + 2] = (crc >>> 8) & 255; chunk[o + 3] = crc & 255;
-  const out = new Uint8Array(u8.length + chunk.length);
-  out.set(u8.subarray(0, insertAt), 0);
-  out.set(chunk, insertAt);
-  out.set(u8.subarray(insertAt), insertAt + chunk.length);
-  return out;
+  return chunk;
+}
+/** 在 IHDR 之后插入 moEg 标记块; 入参/返回 Uint8Array */
+function pngAddMarker(u8, meta) {
+  if (!isPng(u8)) return u8;
+  return pngInsertChunks(u8, [buildMoEgChunk(meta)]);
+}
+/** 一次分配同时插入 moEg + moMt (顺序与先 pngPutTextChunks 再 pngAddMarker 一致: moEg 在前), 只拷贝一遍整图 */
+function pngEmbedMeta(u8, meta, chunks) {
+  if (!isPng(u8)) return u8;
+  const list = [];
+  if (meta) list.push(buildMoEgChunk(meta));
+  if (chunks && chunks.length) { try { list.push(buildMoMtChunk(chunks)); } catch (e) {} }
+  if (!list.length) return u8;
+  return pngInsertChunks(u8, list);
 }
 
 // The PNG chunk is only a candidate hint. Decoded pixels carry the authoritative
@@ -1327,7 +1358,7 @@ const API = {
   probeMagic, detectFrame,
   makePRNG, saltTail, fnv1a, shufflePerm, hilbertOrder, v3TileSize, v3Seed, v3TilePerm, V3_SHIFT,
   encodePngFast, encodePngStore, isPng, crc32,
-  pngAddMarker, pngReadMarker, pngMarkerPayload,
+  pngAddMarker, pngEmbedMeta, pngReadMarker, pngMarkerPayload,
   pngGetTextChunks, pngPutTextChunks, pngReadMetaChunks, pngRestoreTextChunks,
   perceptualTag, tagMatches, contentKey, fnv1aBytes,
   V3_FRAME, V3_MAX_TILE, V3_CAP_TILE,

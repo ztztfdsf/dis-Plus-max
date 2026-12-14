@@ -62,8 +62,7 @@ globalThis.MoeGuardFileMedia = function createFileMedia(core) {
         const enc = core.encodeImage(img, { salt, tile });
         let bytes = await core.encodePngFast(enc);
         const chunks = core.pngGetTextChunks(inputBytes);
-        if (chunks?.length) bytes = core.pngPutTextChunks(bytes, chunks);
-        bytes = core.pngAddMarker(bytes, enc.meta);
+        bytes = core.pngEmbedMeta(bytes, enc.meta, chunks?.length ? chunks : null);
         const m = core.pngReadMarker(bytes.subarray(0, 128), salt);
         if (!m?.saltOk || m.w !== img.width || m.h !== img.height) throw new Error('输出标记校验失败');
         return bytes;

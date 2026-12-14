@@ -38,6 +38,7 @@ function fixture({ hostQueues = false, enabled = true } = {}) {
     __MoeGuardCore: { contentKey: () => 'id', perceptualTag: () => 'tag', tagMatches: () => false,
       detectMeta: () => false, encodeImage: () => ({ width: 1, height: 1 }) },
     _moeFormat: { blobToImageData: async () => ({ width: 1, height: 1 }), resizeImageData: b => b,
+      encodedBytes: async () => new Uint8Array(4),
       encodedToBlob: async () => new Blob([new Uint8Array(4)]) },
   };
   const document = { addEventListener(k, cb) { (docListeners[k] ||= []).push(cb); } };

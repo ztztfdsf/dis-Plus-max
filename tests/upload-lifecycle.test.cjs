@@ -44,7 +44,8 @@ function fixture(code, { encodeThrows = false, alreadyMoe = false, slowEncode = 
     },
     _moeFormat: {
       blobToImageData: async () => ({ width: 2, height: 2, data: new Uint8ClampedArray(16) }),
-      resizeImageData: b => b, encodedToBlob: async (enc) => { await enc; return new Blob([new Uint8Array([1, 2, 3, 4])]); },
+      resizeImageData: b => b, encodedBytes: async (enc) => { await enc; return new Uint8Array([1, 2, 3, 4]); },
+      encodedToBlob: async (enc) => { await enc; return new Blob([new Uint8Array([1, 2, 3, 4])]); },
     },
   };
   const document = { addEventListener(k, cb) { (docListeners[k] ||= []).push(cb); } };
@@ -63,6 +64,10 @@ function fixture(code, { encodeThrows = false, alreadyMoe = false, slowEncode = 
     /* 模拟 content.js 手动翻 ✕/○: decisions + manualFlip 消息 */
     flip(ck, obf) {
       for (const cb of winListeners.message || []) cb({ data: { __moe: 1, decisions: [{ fp: 'tag', ck, obfuscate: obf, manual: true, at: Date.now() }], manualFlip: { ck, fp: 'tag' } } });
+    },
+    /* 模拟 content.js 自动审查结论 (没有 manualFlip) */
+    decide(ck, obf) {
+      for (const cb of winListeners.message || []) cb({ data: { __moe: 1, decisions: [{ fp: 'tag', ck, obfuscate: obf, manual: false, at: Date.now() }], manualFlip: null } });
     },
     get sends() { return sends; }, get encodeCalls() { return encodeCalls; }, get aborted() { return aborted; },
     editor,
@@ -166,7 +171,7 @@ for (const [name, code] of Object.entries(variants)) {
     assert.ok(put[0].body && put[0].body.byteLength > 0, '原始字节放行');
   });
 
-  test(name + ': 反复翻转 (✕→○→✕) → 最后一次结论生效', async () => {
+  test(name + ': 反复翻转 (✕→○→✕) → 最后一次结论生效，且同一结论不重编 (翻转缓存)', async () => {
     const f = fixture(code, { slowEncode: false });
     f.upload();
     await tick(60);
@@ -180,8 +185,23 @@ for (const [name, code] of Object.entries(variants)) {
     await settle();
     const put = f.sends.filter(s => s.method === 'PUT');
     assert.equal(put.length, 1);
-    assert.ok(f.encodeCalls >= 2, '✕ 至少编了两次 (中间 ○ 那次不编码)');
+    assert.equal(f.encodeCalls, 1, '✕ 只编一次 (○ 不编码, 翻回 ✕ 命中缓存)');
     assert.notEqual(put[0].body.byteLength, PNG.length, '发出的是混淆字节');
+  });
+
+  test(name + ': 自动结论一到就预编码 (不等超时, 按发送零等待)', async () => {
+    const f = fixture(code, { slowEncode: true });
+    f.upload();
+    await tick(60);                 // 登记完成, 自动结论还没到
+    f.decide('ck', true);           // 自动审查结论到达
+    await tick(300);                // 慢编码 200ms 跑完
+    assert.equal(f.encodeCalls, 1, '结论到达即触发预编码');
+    f.press();
+    await settle();
+    const put = f.sends.filter(s => s.method === 'PUT');
+    assert.equal(put.length, 1);
+    assert.notEqual(put[0].body.byteLength, PNG.length, '发出的是预编码好的混淆字节');
+    assert.ok(f.log.some(e => e.ev === 'pre-encode'), '有 pre-encode 记录');
   });
 
   test(name + ': 登记期取消（abort 先于编码完成）→ 不上传', async () => {

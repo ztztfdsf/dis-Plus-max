@@ -161,20 +161,18 @@
     return new Promise((res) => c.toBlob((b) => res(b), type));
   };
 
-  // 混淆产物専用: PNG + 插入 moEg 标记块 (让对方只读 128 字节就能认出喵图)
-  // 可选携带原图文本元数据 (ComfyUI workflow 等, 存 moMt chunk)
-  w.encodedToBlob = async function (enc, chunks) {
+  // 混淆产物専用: PNG + moEg 标记块 + 可选 moMt 原图文本元数据 (ComfyUI workflow 等)
+  // 直接返回字节: XHR 主路径不需要 Blob 包装 + blob.arrayBuffer 两次整图拷贝
+  w.encodedBytes = async function (enc, chunks) {
     const Core = window.__MoeGuardCore;
     let u8 = await w.encodePng(enc);
-    if (!Core || !enc.meta) return new Blob([u8], { type: 'image/png' });
-    // 【顺序要紧】先插 moMt 再插 moEg
-    //   两个函数都插在 IHDR 后, 后插的在前。moMt 可能大到 1.2MB (ComfyUI workflow),
-    //   若 moEg 先插就会被 moMt 顶到 128 字节之外 → 对方预筛读不到标记 → 不触发解码。
-    if (chunks && chunks.length) {
-      try { u8 = Core.pngPutTextChunks(u8, chunks); } catch (e) {}
-    }
-    try { u8 = Core.pngAddMarker(u8, enc.meta); } catch (e) {}
-    return new Blob([u8], { type: 'image/png' });
+    if (!Core || !enc.meta) return u8;
+    // 【顺序要紧】moEg 必须在 moMt 前面 (moMt 可能大到 1.2MB, 否则 moEg 被顶到 128 字节之外)
+    try { u8 = Core.pngEmbedMeta(u8, enc.meta, chunks && chunks.length ? chunks : null); } catch (e) {}
+    return u8;
+  };
+  w.encodedToBlob = async function (enc, chunks) {
+    return new Blob([await w.encodedBytes(enc, chunks)], { type: 'image/png' });
   };
 
   // 解码产物専用: 把 moMt 里的元数据 (ComfyUI 工作流) 以标准 tEXt 写回还原图

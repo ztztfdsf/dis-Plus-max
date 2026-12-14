@@ -372,6 +372,17 @@
       const txt = tag ? tag.textContent : '';
       ok('还原后角标直接写「已解析」', /已解析|已混淆/.test(txt) && !/快解/.test(txt), 'tag=' + JSON.stringify(txt));
       ok('已解析后就有「下载」按钮', !!li.querySelector('.moe-msg-dl'), 'dl=' + !!li.querySelector('.moe-msg-dl'));
+      /* 【角标时序】主人 2026-12: 查出来是混淆图就立刻挂「解码中」, 不等解完;
+       * 超时换成「解码失败」。 */
+      im.dataset.moeScan = 'decoding';
+      window.__MoeUI.tagAvatar(im, 'decoding', false);
+      const txtD = (li.querySelector('.moe-msg-tag') || {}).textContent || '';
+      ok('已确认是混淆图 → 角标立刻是「解码中」', /解码中/.test(txtD), 'tag=' + JSON.stringify(txtD));
+      ok('解码中时不出「下载」按钮', !li.querySelector('.moe-msg-dl'), 'dl=' + !!li.querySelector('.moe-msg-dl'));
+      im.dataset.moeScan = 'failed';
+      window.__MoeUI.tagAvatar(im, 'failed', false);
+      const txtF = (li.querySelector('.moe-msg-tag') || {}).textContent || '';
+      ok('超时后角标变成「解码失败」', /解码失败/.test(txtF), 'tag=' + JSON.stringify(txtF));
     } finally { li.remove(); }
   })();
 

@@ -547,6 +547,43 @@
    *   改成常驻队列: 每一笔落地立刻补位, 扫描只是往队列里加活。 */
   const decodeQueue = [];    // [{img, raw, orig, dist, at}]
   const DECODE_WATCHDOG_MS = 20000;
+  /* 【角标时序】主人 2026-12 要求:
+   *   查出来是混淆图 → 立刻挂「解码中」(不等解码完成)
+   *   超时还没下来 → 换成「解码失败」
+   * moeKnown = 预筛已经确认为混淆图的附件 (按附件路径), 用来把 pending 尽快转成 decoding。
+   * 超时从【首次确认是混淆图】开始计, 不是从入队计 —— 排队本身不该算失败。 */
+  const moeKnown = new Set();
+  const DECODE_FAIL_MS = 30000;   // 确认是混淆图后 30s 还没出图 → 角标改「解码失败」
+  function markMoe(img, key) {
+    try {
+      if (!img || !img.dataset) return;
+      if (key) moeKnown.add(key);
+      const s = img.dataset.moeScan;
+      if (s === 'decoded' || s === 'decoding' || s === 'failed') return;   // failed 不再跳回 decoding, 角标不要闪
+      if (s === 'bad-salt' || s === 'resized') return;
+      img.dataset.moeScan = 'decoding';
+      if (!img.dataset.moeT0) img.dataset.moeT0 = String(Date.now());
+      retagSoon(60);
+    } catch (e) {}
+  }
+  /** 扫一遍把 pending→decoding、耗时超标的 decoding→failed (retagAll 里调, 250ms 节流已够) */
+  function sweepDecodeBadges() {
+    let dirty = false;
+    try {
+      for (const img of document.querySelectorAll('img[data-moe-scan="pending"]')) {
+        const raw = img.dataset.moeScanSrc || '';
+        if (!raw) continue;
+        if (moeKnown.has(attachKey(toOriginalUrl(raw)))) { markMoe(img, ''); dirty = true; }
+      }
+      const now = Date.now();
+      for (const img of document.querySelectorAll('img[data-moe-scan="decoding"], img[data-moe-scan="failed"]')) {
+        const t0 = +(img.dataset.moeT0 || 0);
+        if (!t0) { img.dataset.moeT0 = String(now); continue; }
+        if (img.dataset.moeScan === 'decoding' && now - t0 > DECODE_FAIL_MS) { img.dataset.moeScan = 'failed'; dirty = true; }
+      }
+    } catch (e) {}
+    return dirty;
+  }
 
   /* 【死锁修复】丢弃一个 job 时必须把它身上的 pending 标记清掉。
    * 旧版只 continue 不清理 → 该 img 的 dataset.moeScan 永远停在 'pending',
@@ -685,6 +722,7 @@
     if (img.dataset.moeScan === 'decoded' && !img.dataset.moeApprox) return true;   // 已经是精确版
     const pre = await prefilter(orig).catch(() => 'retry');
     if (pre !== 'moe') return false;                 // legacy 图没有 w/h, 解不出网格
+    markMoe(img, attachKey(orig));                    // 已确认是混淆图 → 角标立刻挂「解码中」
     const mk = markerCache.get(attachKey(orig));
     if (!mk || !mk.saltOk || !mk.w || !mk.h) return false;
     let ok = false;
@@ -770,6 +808,9 @@
       try { shown = await decodeFast(img, raw, orig); } catch (e) { stamp('preview', 'err:' + (e && e.message)); }
     }
     if (shown) { stamp('last', 'shown'); return; }
+    /* 走精确链前再确认一下是不是混淆图 (prefilter 有缓存, 不再发请求):
+     * 确认了就立刻挂「解码中」—— 主人要的是「查过就打标」, 不是等解码完才打。 */
+    try { if (await prefilter(orig) === 'moe') markMoe(img, attachKey(orig)); } catch (e) {}
     /* 解不出还原图 (非喵图 / 无标记 / 网络失败) → 走精确链 */
     let r;
     try { r = await decodeUrl(orig); }
@@ -829,9 +870,10 @@
   let lastScanAt = 0;
   /** 重打标 (角标坐标) 有节流: 滚动/新图会连续踢很多次, 每次都全 DOM 重排就是白烧主线程 */
   let retagTimer = 0, retagAt = 0;
-  function retagSoon() {
+  function retagSoon(cap) {
     if (retagTimer) return;
-    const wait = Math.max(0, 250 - (Date.now() - retagAt));
+    /* cap: 最多等多久 (默认 250ms 节流)。「解码中」要快出, 传 60。 */
+    const wait = Math.max(0, Math.min(cap > 0 ? cap : 250, 250) - (Date.now() - retagAt));
     retagTimer = setTimeout(() => { retagTimer = 0; retagAt = Date.now(); try { retagAll(); } catch (e) {} }, wait);
   }
   let scanTimer = 0;
@@ -868,8 +910,13 @@
         if (img.dataset.moeUrl === img.getAttribute('src')) continue;  // 已接管, 未被覆盖
         // 被 Discord 重渲染覆盖 → 落回下面流程, swapIfKnown 用 shownSync 立刻夺回
       } else if (img.dataset.moeScan && img.dataset.moeScanSrc === raw) {
-        /* lazy = 按需模式下「不在视口、还没动手」的图, 不能当已处理跳掉 */
-        if (img.dataset.moeScan !== 'lazy') continue;
+        /* lazy = 不在视口、还没动手的图, 不能当已处理跳掉。
+         * failed = 上一轮超时失败, 一分钟后再给一次机会 (不秒重试, 否则失败一次就变成疯狂重下)。 */
+        if (img.dataset.moeScan === 'failed') {
+          if (Date.now() - (+img.dataset.moeT0 || 0) > 60000) {
+            delete img.dataset.moeScan; delete img.dataset.moeScanSrc; delete img.dataset.moeT0;
+          } else continue;
+        } else if (img.dataset.moeScan !== 'lazy') continue;
       }
       if (!isAttachment(raw) && !DEV_ANY_IMAGE) {
         img.dataset.moeScan = 'skip'; img.dataset.moeScanSrc = raw; skip++; continue;
@@ -1653,18 +1700,24 @@
       anchor.dataset.moeTagged = '1';
       if (getComputedStyle(anchor).position === 'static') anchor.style.position = 'relative';
 
-      // 本条消息里所有被我们处理过的图 (徒标文案只看这些)
+      /* 本条消息里所有被我们处理过的图 (徒标文案只看这些)
+       * decoding = 已确认是混淆图、还在还原中; failed = 超时没下来。
+       * pending 不进清单: 那只是排队了, 还不知道是不是混淆图, 挂标等于误报。 */
       const shots = [...anchor.querySelectorAll('img[data-moe-scan]')]
-        .filter((i) => /^(decoded|resized|bad-salt)$/.test(i.dataset.moeScan || ''));
+        .filter((i) => /^(decoded|resized|bad-salt|decoding|failed)$/.test(i.dataset.moeScan || ''));
       if (!shots.length) return;
       const decoded = shots.filter((i) => i.dataset.moeScan === 'decoded');
+      const pending = shots.filter((i) => i.dataset.moeScan === 'decoding');
+      const failed = shots.filter((i) => i.dataset.moeScan === 'failed');
       const pickable = shotsIn(anchor);            // 下载弹窗能选的 (含未混淆的附件)
 
       const li = img.closest('li[id^="chat-messages"], li');
       const mine = isMine(anchor, li);
 
       const base = decoded.length ? (mine === true ? '已混淆' : '已解析')
-        : (shots[0].dataset.moeScan === 'resized' ? '需原图' : '喵图');
+        : pending.length ? '解码中'
+          : failed.length ? '解码失败'
+            : (shots[0].dataset.moeScan === 'resized' ? '需原图' : '喵图');
       const label = shots.length > 1 ? base + ' ' + shots.length : base;
       const anyMeta = decoded.some((i) => i.dataset.moeMeta === '1');
 
@@ -1687,7 +1740,11 @@
         bar.appendChild(tag);
       }
       if (tag.textContent !== label) tag.textContent = label;
-      tag.title = (mine === true ? '这条消息的图已混淆上传' : '已自动解码为原图')
+      tag.title = (mine === true ? '这条消息的图已混淆上传'
+        : decoded.length ? '已自动解码为原图'
+          : pending.length ? '正在还原（已确认是混淆图）'
+            : failed.length ? '还原超时失败，滚回来或点「下载」会重试'
+              : '这条消息里是喵图')
         + ' · ' + shots.length + ' 张' + (anyMeta ? ' · 含工作流元数据' : '');
 
       let dl = bar.querySelector(':scope > .moe-msg-dl');
@@ -1818,6 +1875,7 @@
   /** 每轮重新贴徽标 (Discord 重渲染会把注入的 DOM 刷掉) */
   function retagAll() {
     try {
+      sweepDecodeBadges();          // pending→decoding (查过就打标), decoding 超时→failed
       const seen = new Set();
       for (const img of document.querySelectorAll('img[data-moe-scan="decoded"]')) {
         // Discord 重渲染会把 inline aspect-ratio 刷回混淆图的比例 → 每轮重新校准
@@ -1827,7 +1885,7 @@
         const a = msgAnchor(img);
         if (a && !seen.has(a)) { seen.add(a); tagAvatar(img, 'decoded', img.dataset.moeMeta === '1'); }
       }
-      for (const s of ['resized', 'bad-salt']) {
+      for (const s of ['resized', 'bad-salt', 'decoding', 'failed']) {
         for (const img of document.querySelectorAll('img[data-moe-scan="' + s + '"]')) {
           if (img.closest('[class*="carouselModal"], [class*="imageDetails"]')) continue;
           const a = msgAnchor(img);
@@ -1836,7 +1894,7 @@
       }
       // 图/消息被删 → 徽标跟着没
       document.querySelectorAll('[data-moe-tagged="1"]').forEach((a) => {
-        if (!a.querySelector('img[data-moe-scan="decoded"], img[data-moe-scan="resized"], img[data-moe-scan="bad-salt"]')) {
+        if (!a.querySelector('img[data-moe-scan="decoded"], img[data-moe-scan="resized"], img[data-moe-scan="bad-salt"], img[data-moe-scan="decoding"], img[data-moe-scan="failed"]')) {
           a.querySelectorAll(':scope > .moe-msg-bar, :scope > .moe-msg-tag, :scope > .moe-msg-dl').forEach((e) => e.remove());
           delete a.dataset.moeTagged;
         }

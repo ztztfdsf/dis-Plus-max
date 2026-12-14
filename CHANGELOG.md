@@ -1007,3 +1007,8 @@ sha256 逐字节相同），所以上面 Chrome 段的四个修复在 Edge 上�
 - Equicord 补齐两档流程：拿到 `moEg` 标记后先用屏幕上那份本地缩略图做 `decodePreview` 预览解码，立刻上屏、角标「解码中」（不出下载钮）；原图字节到货后再换成逐像素精确版，角标「已解码」+下载。预览档只发一次本地缩略图请求（命中浏览器缓存），失败静默不影响精确档。
 - `equicord/file-media.js` 新增 `previewBlob(blob, {w,h,salt})`，`media.mjs` 导出；`attachment.mjs` 的 `readCarrier` 增加可选 `onMarker` 回调（第 5 参，不改变现有调用）。
 - 五端同源重打：chrome / edge / firefox / userscript / equicord。
+
+## 3.9.7
+- 发图混淆 PNG 体积优化（MOE v3 格式不变、三端兼容）：不透明图写 RGB（color type 2）省掉 alpha 通道（−10%）；解码器不读的填充格改写该源 tile 平均色（纯色块几乎压成 0 字节，非整数倍尺寸再省 ~20%，本地缩略图预览 MAE 持平）；逐行自适应滤波 Sub/Up/Paeth（2048² 再 −6.7%）。实测同一张含元数据：2048² 5,530,690→4,643,260 B（−16.0%）、1072×1920 −32.3%、1448×1086 −28.8%。
+- 发图状态机修复：自动审查结论到达即触发预编码；结论 ck 与上传字节 ck 不一致（Discord 传前重压 webp）时靠指纹严格匹配 + 懒算 fp；`releaseOne` 等待条件 `state==='releasing'`（预编码中按 Enter 不再并发重编两遍）；放行途中手动翻转生效；登记超时后迟到字节不再复活幽灵项；改 salt/tile/maxDim 作废旧预编码重编；翻转按配置签名缓存；`ensureFp` 去重；编码后释放像素数组；登记不再整图解码。
+- 新增测试：core 69/69（colorType 2 / 透明保留 6 / 填充格往返无损）、上传生命周期 28/28、发送意图 8/8、Equicord 6/6、真实 Chrome 仿真台 72/72。见 docs/发图体积优化.md。

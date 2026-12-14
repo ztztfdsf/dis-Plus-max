@@ -726,6 +726,19 @@
     const mk = markerCache.get(attachKey(orig));
     if (!mk || !mk.saltOk || !mk.w || !mk.h) return false;
     let ok = false;
+    /* ⓪ 【白捡的 S=1】预筛要的是前 128 字节, 但 CDN 有时不吃 Range 会把整份编码图回给我们
+     *    (prefilter 已存进 fullBytes)。这份字节就是完整原图 → 直接走精确解码, 零额外流量。
+     *    以前这些字节只在下「下载」时才会被用掉, 列表里白白把 512 宽缩略图放大着看。 */
+    if (fullBytes.has(attachKey(orig))) {
+      try {
+        const r0 = await decodeUrl(orig, true);
+        if (r0 && r0.status === 'decoded' && r0.blob) {
+          applyDecoded(img, raw, { url: URL.createObjectURL(r0.blob), width: r0.width, height: r0.height, hasMeta: !!r0.hasMeta });
+          stamp('preview', '预筛白捡整图 → 精确 ' + r0.width + 'x' + r0.height);
+          return true;
+        }
+      } catch (e) { stamp('preview', 'full-bytes:' + ((e && e.message) || '?')); }
+    }
     /* ① 本地已有字节 (blob / HTTP 缓存) —— 零下载, 先让屏幕上有画面 */
     const loc = await localBytes(img, raw);
     let pv = null;
@@ -743,11 +756,21 @@
    *  - CDN 地址 → force-cache; CDN 带长 max-age, 命中就零网络
    *  【为何不能直接 canvas 读像素】非 CORS 的图会把 canvas 污染,
    *  getImageData 直接抛 SecurityError —— 那不是“已在内存就能读”。 */
+  /* 浏览器是否真的抓过这个 URL (资源时间线里有条目才算)。
+   * 为何要问: force-cache 在【没有缓存时仍会发请求】—— 2026 的 raw 是 CDN 原图 URL,
+   * 一旦没缓存就是静默下 2.6~4MB 混淆原图, 只为拿一份比页面缩略图好一点的字节。 */
+  function wasFetched(u) {
+    try {
+      const es = performance.getEntriesByType('resource');
+      for (let i = 0; i < es.length; i++) if (es[i].name === u) return true;
+    } catch (e) {}
+    return false;
+  }
   async function localBytes(img, raw) {
     const s = (img && (img.currentSrc || img.src)) || '';
     const tries = [];
     if (/^blob:/i.test(s)) tries.push({ url: s, from: 'blob', opts: undefined });
-    if (raw && /^https?:/i.test(raw)) tries.push({ url: raw, from: 'cache', opts: { cache: 'force-cache', credentials: 'omit' } });
+    if (raw && /^https?:/i.test(raw) && wasFetched(raw)) tries.push({ url: raw, from: 'cache', opts: { cache: 'force-cache', credentials: 'omit' } });
     for (const t of tries) {
       try {
         const r = await fetch(t.url, t.opts);

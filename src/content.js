@@ -717,6 +717,7 @@
    *  这条路不下载“原图”: 本地字节走 blob / HTTP 缓存, 高清那份是 ~450KB 的 avif。
    *  逐像素精确的原图只在【下载】时才拉 (见 decodeUrl)。 */
   let avifBroken = false;      // 浏览器/代理解不了 avif 时置位, 后续直接走 webp
+  let previewSeq = [];         // 最近几次上屏源 (诊断面板可见, 用于确认本地档→高清档顺序)
   async function decodeFast(img, raw, orig) {
     if (!img) return false;
     if (img.dataset.moeScan === 'decoded' && !img.dataset.moeApprox) return true;   // 已经是精确版
@@ -742,7 +743,12 @@
     /* ① 本地已有字节 (blob / HTTP 缓存) —— 零下载, 先让屏幕上有画面 */
     const loc = await localBytes(img, raw);
     let pv = null;
-    if (loc) pv = await applyPreviewBytes(img, raw, orig, mk, loc.bytes, loc.from + ' ' + Math.round(loc.size / 1024) + 'KB');
+    if (loc) {
+      const fromLoc = loc.from + (loc.size ? ' ' + Math.round(loc.size / 1024) + 'KB' : '');
+      pv = loc.low
+        ? await applyPreviewLow(img, raw, orig, mk, loc.low, fromLoc)
+        : await applyPreviewBytes(img, raw, orig, mk, loc.bytes, fromLoc);
+    }
     if (pv && pv.scale <= 1.15) return true;         // 本地就够清 → 不必再要高清
     ok = !!pv;
     /* ② 原尺寸 avif (~450KB) —— 视觉无损。失败就留着本地那份凑合 */
@@ -752,13 +758,26 @@
   }
 
   /** 预览字节的【本地】来源: 不发请求就能拿到的那些
-   *  - blob: → Discord 2026+ 用 blob 渲染, 同源可直接 fetch
-   *  - CDN 地址 → force-cache; CDN 带长 max-age, 命中就零网络
-   *  【为何不能直接 canvas 读像素】非 CORS 的图会把 canvas 污染,
-   *  getImageData 直接抛 SecurityError —— 那不是“已在内存就能读”。 */
-  /* 浏览器是否真的抓过这个 URL (资源时间线里有条目才算)。
-   * 为何要问: force-cache 在【没有缓存时仍会发请求】—— 2026 的 raw 是 CDN 原图 URL,
-   * 一旦没缓存就是静默下 2.6~4MB 混淆原图, 只为拿一份比页面缩略图好一点的字节。 */
+   *  - blob: → Discord 2026+ 用 blob 渲染; 【不能用 fetch(blob:)】:
+   *    Firefox 内容脚本的 fetch 受页面 CSP 约束, Discord 的 connect-src 里没有 blob: →
+   *    NetworkError (实测); 但同源 blob 的 <img> 画进 canvas 不受 CSP 影响且不污染画布。
+   *  - http 缩略图 → 当前显示的那张 img URL (已在内存/缓存), force-cache 零网络。
+   *  - CDN 原图 URL → 只有性能时间线确认浏览器抓过才 force-cache;
+   *    否则 force-cache 在无缓存时仍会发请求 → 静默下 2.6~4MB 原图。
+   *  【为何一般不能 canvas 读跨域图】非 CORS 的 http 图会把 canvas 污染,
+   *  getImageData 抛 SecurityError —— 只有 blob: 同源图可以。 */
+  function imageToImageData(img) {
+    try {
+      const w = img.naturalWidth || 0, h = img.naturalHeight || 0;
+      if (!w || !h) return null;
+      const c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      const g = c.getContext('2d', { willReadFrequently: true });
+      g.drawImage(img, 0, 0, w, h);
+      return g.getImageData(0, 0, w, h);
+    } catch (e) { stamp('preview', 'img2data:' + ((e && e.message) || '?')); return null; }
+  }
+  /** 浏览器是否真的抓过这个 URL (资源时间线里有条目才算)。 */
   function wasFetched(u) {
     try {
       const es = performance.getEntriesByType('resource');
@@ -769,8 +788,16 @@
   async function localBytes(img, raw) {
     const s = (img && (img.currentSrc || img.src)) || '';
     const tries = [];
-    if (/^blob:/i.test(s)) tries.push({ url: s, from: 'blob', opts: undefined });
-    if (raw && /^https?:/i.test(raw) && wasFetched(raw)) tries.push({ url: raw, from: 'cache', opts: { cache: 'force-cache', credentials: 'omit' } });
+    if (/^blob:/i.test(s)) {
+      if (img && !img.naturalWidth && typeof img.decode === 'function') {
+        try { await Promise.race([img.decode(), new Promise((r) => setTimeout(r, 1200))]); } catch (e) {}
+      }
+      const low = imageToImageData(img);
+      if (low) return { low, from: 'blob', size: 0 };
+      tries.push({ url: s, from: 'blob', opts: undefined });
+    }
+    if (/^https?:/i.test(s) && isAttachment(s)) tries.push({ url: s, from: 'img', opts: { cache: 'force-cache', credentials: 'omit' } });
+    if (raw && /^https?:/i.test(raw) && raw !== s && wasFetched(raw)) tries.push({ url: raw, from: 'cache', opts: { cache: 'force-cache', credentials: 'omit' } });
     for (const t of tries) {
       try {
         const r = await fetch(t.url, t.opts);
@@ -782,19 +809,28 @@
     return null;
   }
 
-  /** 字节 → 还原图上屏（近似版）; 返回 pv（含 scale）或 null */
-  async function applyPreviewBytes(img, raw, orig, mk, bytes, from) {
-    let low;
-    try { low = await FMT.blobToImageData(new Blob([bytes])); }
-    catch (e) { stamp('preview', (from || '?') + ':decode'); return null; }
+  /** ImageData → 还原图上屏（近似版）; 返回 pv（含 scale）或 null */
+  async function applyPreviewLow(img, raw, orig, mk, low, from) {
     const pv = Core.decodePreview(low, { w: mk.w, h: mk.h, salt: cfg.salt, tile: cfg.tile || undefined, denoise: cfg.previewDenoise !== false });
     if (!pv || !pv.ok) { stamp('preview', (from || '?') + ':' + (pv && pv.reason)); return null; }
     const cur = shownSync.get(attachKey(orig));
     if (cur && cur.precise) return pv;               // 精确版已上屏, 不拿近似版覆盖
     const blob = await FMT.imageDataToBlob(pv, 'image/png');
     applyShown(img, raw, { url: URL.createObjectURL(blob), width: pv.width, height: pv.height, precise: false, hasMeta: false });
-    stamp('preview', pv.width + 'x' + pv.height + ' S=' + pv.scale.toFixed(2) + ' 源=' + (from || '?') + (pv.denoised ? ' 降噪' : ''));
+    const msg = pv.width + 'x' + pv.height + ' S=' + pv.scale.toFixed(2) + ' 源=' + (from || '?') + (pv.denoised ? ' 降噪' : '');
+    stamp('preview', msg);
+    try {
+      previewSeq.push(from || '?');
+      if (previewSeq.length > 4) previewSeq = previewSeq.slice(-4);
+      stamp('previewSeq', previewSeq.join(' → '));
+    } catch (e) {}
     return pv;
+  }
+  async function applyPreviewBytes(img, raw, orig, mk, bytes, from) {
+    let low;
+    try { low = await FMT.blobToImageData(new Blob([bytes])); }
+    catch (e) { stamp('preview', (from || '?') + ':decode'); return null; }
+    return applyPreviewLow(img, raw, orig, mk, low, from);
   }
 
   /** 网络链: 原尺寸 avif (451KB) → webp 有损 (337KB) → 页面缩略图 */

@@ -1012,3 +1012,8 @@ sha256 逐字节相同），所以上面 Chrome 段的四个修复在 Edge 上�
 - 发图混淆 PNG 体积优化（MOE v3 格式不变、三端兼容）：不透明图写 RGB（color type 2）省掉 alpha 通道（−10%）；解码器不读的填充格改写该源 tile 平均色（纯色块几乎压成 0 字节，非整数倍尺寸再省 ~20%，本地缩略图预览 MAE 持平）；逐行自适应滤波 Sub/Up/Paeth（2048² 再 −6.7%）。实测同一张含元数据：2048² 5,530,690→4,643,260 B（−16.0%）、1072×1920 −32.3%、1448×1086 −28.8%。
 - 发图状态机修复：自动审查结论到达即触发预编码；结论 ck 与上传字节 ck 不一致（Discord 传前重压 webp）时靠指纹严格匹配 + 懒算 fp；`releaseOne` 等待条件 `state==='releasing'`（预编码中按 Enter 不再并发重编两遍）；放行途中手动翻转生效；登记超时后迟到字节不再复活幽灵项；改 salt/tile/maxDim 作废旧预编码重编；翻转按配置签名缓存；`ensureFp` 去重；编码后释放像素数组；登记不再整图解码。
 - 新增测试：core 69/69（colorType 2 / 透明保留 6 / 填充格往返无损）、上传生命周期 28/28、发送意图 8/8、Equicord 6/6、真实 Chrome 仿真台 72/72。见 docs/发图体积优化.md。
+
+## 3.9.8
+- 修「本地预览图被跳过、直接拉云端 avif」：Firefox 内容脚本的 fetch 受页面 CSP 约束，Discord 的 `connect-src` 不含 `blob:`，`fetch(blob:…)` 直接 NetworkError（实测复现），本地档拿不到字节所以整段被跳过。改为把页面同源 blob 的 `<img>` 画进 canvas 取 `ImageData`（不受 CSP 影响且不污染画布）喂给 `decodePreview`；保留 Canvas 失败时的 fetch 兜底。
+- 顺带：若页面某天不走 blob、直接显示 http 缩略图，`localBytes()` 现在会把「当前显示的那张 img URL」作为 force-cache 源（此前只认 raw 原图 URL 且要求资源时间线命中，时间线被清/溢出时会误跳过本地档）。
+- 诊断面板新增 `previewSeq`（最近 4 次上屏源，例如 `blob → avif 451KB`），可一眼确认本地档确实先上了再被高清档替换。

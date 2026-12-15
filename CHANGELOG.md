@@ -1019,7 +1019,7 @@ sha256 逐字节相同），所以上面 Chrome 段的四个修复在 Edge 上�
 - 诊断面板新增 `previewSeq`（最近 4 次上屏源，例如 `blob → avif 451KB`），可一眼确认本地档确实先上了再被高清档替换。
 - 安卓：设置入口不再覆盖任何原生选项——在「账户设置」分区首项（帐户/Account）之前独立插入一行 MoeGuard（RN ReactViewGroup 的 onLayout 是空实现，addView 后自己 measure/layout，并用 translationY 把锚点及以下行下移、ScrollView 底部 padding 补滚动范围，RN 重排后自动 reapply）；「剪辑片段/Clips」文本只作为设置页渲染的触发信号。`android/java/moe/NativeControls.java`、`MoeSettings.java`（VERSION 3.9.8）。
 
-## 3.9.9
+## 4.0.0
 - 五路子代理审查后统一收图口径为「本地粗解 → 云端预览细解」；审查总档 docs/多端两档链路审查.md。
 - 浏览器（Chrome/Edge/Firefox/userscript）：
   - 修普通图仍预发整图下载（decodeUrl 先等预筛结论；预筛 no/bad-salt 直接返回；runDecode 只有 legacy 走精确链）。

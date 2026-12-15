@@ -1017,3 +1017,4 @@ sha256 逐字节相同），所以上面 Chrome 段的四个修复在 Edge 上�
 - 修「本地预览图被跳过、直接拉云端 avif」：Firefox 内容脚本的 fetch 受页面 CSP 约束，Discord 的 `connect-src` 不含 `blob:`，`fetch(blob:…)` 直接 NetworkError（实测复现），本地档拿不到字节所以整段被跳过。改为把页面同源 blob 的 `<img>` 画进 canvas 取 `ImageData`（不受 CSP 影响且不污染画布）喂给 `decodePreview`；保留 Canvas 失败时的 fetch 兜底。
 - 顺带：若页面某天不走 blob、直接显示 http 缩略图，`localBytes()` 现在会把「当前显示的那张 img URL」作为 force-cache 源（此前只认 raw 原图 URL 且要求资源时间线命中，时间线被清/溢出时会误跳过本地档）。
 - 诊断面板新增 `previewSeq`（最近 4 次上屏源，例如 `blob → avif 451KB`），可一眼确认本地档确实先上了再被高清档替换。
+- 安卓：设置入口不再覆盖任何原生选项——在「账户设置」分区首项（帐户/Account）之前独立插入一行 MoeGuard（RN ReactViewGroup 的 onLayout 是空实现，addView 后自己 measure/layout，并用 translationY 把锚点及以下行下移、ScrollView 底部 padding 补滚动范围，RN 重排后自动 reapply）；「剪辑片段/Clips」文本只作为设置页渲染的触发信号。`android/java/moe/NativeControls.java`、`MoeSettings.java`（VERSION 3.9.8）。

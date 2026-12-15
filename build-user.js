@@ -224,11 +224,9 @@ function patchHookLogic(src) {
  * 于是这图之后每轮扫描都算不出 raw, 直接被 continue 跳过 (角标也永远回不来)。
  * 三处取 raw 的地方 (scanImages / swapIfKnown / 触屏长按) 补同一条回落。 */
 function patchContent(src) {
-  const LINE = 'if (!raw || /^(blob:|data:)/.test(raw)) raw = origUrlFor(img);   // 2026+ blob: 渲染';
-  const FIXED = 'if (!raw || /^(blob:|data:)/.test(raw)) raw = origUrlFor(img) || (img.dataset && img.dataset.moeOrig) || \'\';   // 2026+ blob: 渲染';
-  const n = src.split(LINE).length - 1;
-  if (n !== 3) throw new Error('content.js 取 raw 的锚点数量变了: 期望 3 处, 实际 ' + n + ' 处');
-  return src.split(LINE).join(FIXED);
+  // 2026-12: 原始地址回落已进 src/content.js (三处都带 img.dataset.moeOrig), 油猴不再单独打补丁。
+  if (!src.includes('origUrlFor(img) || img.dataset.moeOrig')) throw new Error('content.js 缺少 dataset.moeOrig 回落');
+  return src;
 }
 
 /* ══════════════════ 组装 ══════════════════ */

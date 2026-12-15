@@ -249,7 +249,9 @@ function encodeImageV3(img, opts) {
   const salt = opts.salt || '';
   const w = img.width | 0, h = img.height | 0;
   if (!(w > 0 && h > 0)) throw new Error('bad image dims');
-  const T = opts.tile ? Math.min(opts.tile, V3_CAP_TILE) : v3TileSize(w, h);
+  if (w > 65535 || h > 65535) throw new Error('image too large (>65535)');
+  if (opts.tile != null && opts.tile !== 0 && (opts.tile < 2 || opts.tile > V3_CAP_TILE || (opts.tile & (opts.tile - 1)) !== 0)) throw new Error('bad tile (must be power of two)');
+  const T = opts.tile ? opts.tile : v3TileSize(w, h);
   const cols = Math.ceil(w / T), rows = Math.ceil(h / T);
   const gridW = cols * T, gridH = rows * T;
   const F = V3_FRAME;
@@ -820,10 +822,15 @@ function isPng(u8) {
   return !!u8 && u8.length > 8 && u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47;
 }
 
+/* moEg 第 5 字节: 编码 tile 的权威提示。1..11 = log2(T)+1(即 T=2..1024 的 2 幂);
+ * 16 = 旧版 JS 恒写值(未知 T, 读端退回比例拟合); 其它值一律当未知。
+ * payload 长度保持 11 字节, 不破坏旧端 pngReadMarker 校验。 */
+function tileCode(T) { T = T | 0; return (T >= 2 && T <= V3_CAP_TILE && (T & (T - 1)) === 0) ? (31 - Math.clz32(T)) + 1 : 16; }
+function tileFromCode(b) { return (b >= 1 && b <= 11) ? (1 << (b - 1)) : 0; }
 /** 构造 moEg 标记块 */
 function buildMoEgChunk(meta) {
   const tail = saltTail(meta && meta.salt);
-  const w = (meta && meta.w) | 0, h = (meta && meta.h) | 0, B = (meta && meta.B) || 16;
+  const w = (meta && meta.w) | 0, h = (meta && meta.h) | 0, B = (meta && meta.T) ? tileCode(meta.T) : ((meta && meta.B) || 16);
   const payload = new Uint8Array([
     0x4d, 0x4f, 0x45, 0x31,                 // 'MOE1'
     B & 255,
@@ -881,7 +888,8 @@ function pngReadMarker(u8, salt) {
   const d = pngMarkerPayload(u8);
   if (!d || d.length !== 11 || d[0] !== 0x4d || d[1] !== 0x4f || d[2] !== 0x45 || d[3] !== 0x31) return null;
   const tail = saltTail(salt);
-  return { B: d[4] || 16, w: (d[5] << 8) | d[6], h: (d[7] << 8) | d[8],
+  const b = d[4];
+  return { B: b || 16, T: tileFromCode(b), w: (d[5] << 8) | d[6], h: (d[7] << 8) | d[8],
     saltOk: d[9] === tail[0] && d[10] === tail[1] };
 }
 
@@ -1068,10 +1076,15 @@ function decodePreview(img, opts) {
   if (!(w > 0 && h > 0 && tw > 8 && th > 8) || !img.data) return { ok: false, reason: 'bad-input' };
   const F = V3_FRAME;
   const ratio = tw / th;
+  /* opts.tile 是权威 T (来自 moEg 标记, 由发送端写入): 只认它, 不拿比例去猜。
+   * 没有权威 T 才走旧的比例拟合候选链 (老图 / 无标记图)。 */
+  const exactTile = opts.tile && (opts.tile & (opts.tile - 1)) === 0 && opts.tile >= 2 && opts.tile <= V3_CAP_TILE;
   const cands = [];
-  if (opts.tile) cands.push(opts.tile);
-  cands.push(v3TileSize(w, h));
-  for (let T = 64; T <= V3_CAP_TILE; T *= 2) if (cands.indexOf(T) < 0) cands.push(T);
+  if (exactTile) cands.push(opts.tile);
+  else {
+    cands.push(v3TileSize(w, h));
+    for (let T = 64; T <= V3_CAP_TILE; T *= 2) if (cands.indexOf(T) < 0) cands.push(T);
+  }
   let fit = null;
   for (const c of cands) {
     const T = Math.min(c, V3_CAP_TILE);
@@ -1397,7 +1410,7 @@ const API = {
   probeMagic, detectFrame,
   makePRNG, saltTail, fnv1a, shufflePerm, hilbertOrder, v3TileSize, v3Seed, v3TilePerm, V3_SHIFT,
   encodePngFast, encodePngStore, isPng, crc32,
-  pngAddMarker, pngEmbedMeta, pngReadMarker, pngMarkerPayload,
+  pngAddMarker, pngEmbedMeta, pngReadMarker, pngMarkerPayload, tileCode, tileFromCode,
   pngGetTextChunks, pngPutTextChunks, pngReadMetaChunks, pngRestoreTextChunks,
   perceptualTag, tagMatches, contentKey, fnv1aBytes,
   V3_FRAME, V3_MAX_TILE, V3_CAP_TILE,

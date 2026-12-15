@@ -95,16 +95,19 @@ globalThis.MoeGuardFileMedia = function createFileMedia(core) {
         checkPng(bytes, maxCarrierPixels);
         return new Blob([await restorePixels(await pixels(file, maxCarrierPixels), bytes, salt)], { type: 'image/png' });
     }
-    // 本地缩略图 → 可看的预览图 (不发网络请求)。缩略图每个像素是一组源像素的均值,
-    // 只能还原出低频构型; 逐像素精确仍等原图那一档。
-    async function previewBlob(blob, opts = {}) {
-        if (!blob || !blob.size || blob.size > maxBytes) return null;
-        if (!(opts.w > 0 && opts.h > 0)) return null;
-        const img = await pixels(blob, maxCarrierPixels);
-        const pv = core.decodePreview(img, { w: opts.w, h: opts.h, salt: opts.salt || '', denoise: opts.denoise !== false });
+    // 预览解码: 接 ImageData (本地缩略图 canvas 直读) 或 Blob, 产物是可直接上屏的 PNG。
+    // tile 来自 moEg 标记里的权威 T; 未知时省略交给 decodePreview 按比例拟合。
+    async function previewPixels(img, opts = {}) {
+        if (!img || !(opts.w > 0 && opts.h > 0)) return null;
+        const pv = core.decodePreview(img, { w: opts.w, h: opts.h, salt: opts.salt || '', tile: opts.tile || undefined, denoise: opts.denoise !== false });
         if (!pv || !pv.ok) return null;
         const png = await core.encodePngFast(pv);
-        return { blob: new Blob([png], { type: 'image/png' }), width: pv.width, height: pv.height, scale: pv.scale };
+        return { blob: new Blob([png], { type: 'image/png' }), width: pv.width, height: pv.height, scale: pv.scale, tile: pv.tile, solver: pv.solver };
     }
-    return {maxBytes, makeCarrier, encodeFile, restorePixels, decodeFile, previewBlob};
+    async function previewBlob(blob, opts = {}) {
+        if (!blob || !blob.size || blob.size > maxBytes) return null;
+        const img = await pixels(blob, maxCarrierPixels);
+        return previewPixels(img, opts);
+    }
+    return {maxBytes, makeCarrier, encodeFile, restorePixels, decodeFile, previewBlob, previewPixels};
 };

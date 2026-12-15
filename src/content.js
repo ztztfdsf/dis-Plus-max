@@ -281,7 +281,7 @@
       const mk = Core.pngReadMarker(b, cfg.salt);
       /* 顺手留下 marker: 缩略图预览解码要用它里面的 w/h (种子和 tile 网格全靠这两个数) */
       if (mk) { try { markerCache.set(pkey, mk); } catch (e) {} }
-      if (mk) return mk.saltOk ? 'moe' : 'no';
+      if (mk) return mk.saltOk ? 'moe' : 'bad-salt';
       if (b.length >= 24) {
         const w = (b[16] << 24 | b[17] << 16 | b[18] << 8 | b[19]) >>> 0;
         const h = (b[20] << 24 | b[21] << 16 | b[22] << 8 | b[23]) >>> 0;
@@ -333,20 +333,18 @@
        * 现在同时发: 预筛说"不是喵图"就把整图请求掐掉 (只浪费一小段), 说是就等那份下载。
        * 喵图是常态路径 → 省掉一整个来回; 预筛本身失败也不再直接影响解码。 */
       const ctl = new AbortController();
-      const preP = skipPrefilter ? Promise.resolve('moe') : prefilter(origUrl);
-      let frP = null;
+      /* 【先预筛再决定要不要整图】旧版在 await pre 之前就 fetchExactBytes(整图无损 webp),
+       * 预筛说「不是喵图」时 abort 只断得掉直连 (后台/油猴不可中断) → 每张普通图白下整份。
+       * 现在必须先拿到预筛结论: no / bad-salt 直接返回, 一字节整图都不发。 */
+      const pre = skipPrefilter ? 'moe' : await prefilter(origUrl).catch(() => 'retry');
+      if (pre === 'no') return { status: 'not-moe' };
+      if (pre === 'bad-salt') return { status: 'bad-salt' };
+      if (pre === 'retry') return { status: 'fetch-fail', error: 'prefilter:' + (prefilterErr || '?') };
       let fr = fullBytes.get(key);
       if (fr) fullBytes.delete(key);              // 用完即弃, 不长期占内存
-      else frP = fetchExactBytes(origUrl, ctl);
-      const pre = await preP;
-      if (pre === 'no') {
-        try { ctl.abort(); } catch (e) {}
-        if (frP) frP.catch(() => {});
-        return { status: 'not-moe' };
-      }
-      if (!fr) {
-        fr = await frP;
-        if (!fr || !fr.ok) return { status: 'fetch-fail', error: (fr && fr.error) || 'prefilter:' + (prefilterErr || '?') };
+      else {
+        fr = await fetchExactBytes(origUrl, ctl);
+        if (!fr || !fr.ok) return { status: 'fetch-fail', error: (fr && fr.error) || 'fetch' };
       }
       // 元数据 (ComfyUI workflow 等) 在 moMt chunk 里, 从原始字节提取 → 解码后写回还原图
       let metaChunks = null;
@@ -362,9 +360,9 @@
     p.then((r) => {
       if (!r || r.status === 'fetch-fail' || r.status === 'error') {
         cache.delete(key);
-        prefilterCache.delete(origUrl);
+        prefilterCache.delete(attachKey(origUrl));
       }
-    }).catch(() => { cache.delete(key); prefilterCache.delete(origUrl); });
+    }).catch(() => { cache.delete(key); prefilterCache.delete(attachKey(origUrl)); });
     return p;
   }
 
@@ -478,7 +476,15 @@
    *  rec.precise=true  → 逐像素精确版 (只在下载时才会产出)
    *  两者界面上都是「已解析」—— 主人 2026-12 的口径: 视觉无损就够,
    *  完整无损只在【下载】时才拉。 */
-  function applyShown(img, raw, rec) {
+  function tierRank(rec) {
+    if (!rec) return 0;
+    if (rec.precise || rec.tier === 'exact') return 3;
+    return rec.tier === 'cloud' ? 2 : 1;
+  }
+  function applyShown(img, raw, rec, noProp) {
+    const key = attachKey(raw);
+    const exist = shownSync.get(key);
+    if (exist && exist !== rec && tierRank(exist) > tierRank(rec)) return;   // 低档不许覆盖高档
     let url = rec.url;
     if (!url) { url = URL.createObjectURL(rec.blob); rec.url = url; }
     const prev = img.dataset.moeUrl;
@@ -488,11 +494,25 @@
     img.dataset.moeUrl = url;
     img.dataset.moeDim = rec.width + 'x' + rec.height;
     img.dataset.moeMeta = rec.hasMeta ? '1' : '0';
+    img.dataset.moeTier = rec.tier || (rec.precise ? 'exact' : 'local');
     if (rec.precise) delete img.dataset.moeApprox; else img.dataset.moeApprox = '1';
     if (img.getAttribute('src') !== url) { img.removeAttribute('srcset'); img.src = url; }
     fitDecoded(img, rec.width, rec.height);
-    shownSync.set(attachKey(raw), rec);
+    shownSync.set(key, rec);
     if (prev && prev !== url) revokeIfUnused(prev, img);
+    if (!noProp) {
+      /* 【升级传播】同附件在列表和点开的大图里各有一个 <img>: 云端细解/精确档到达后,
+       * 别的 img 若还停在旧档必须一起重套, 否则大图永远停在糊版。 */
+      try {
+        for (const im of document.querySelectorAll('img[data-moe-url]')) {
+          if (im === img) continue;
+          const o = im.dataset.moeOrig || '';
+          if (!o || attachKey(o) !== key) continue;
+          if (im.dataset.moeUrl === url) continue;
+          applyShown(im, o, rec, true);
+        }
+      } catch (e) {}
+    }
     tagAvatar(img, 'decoded', !!rec.hasMeta);
   }
 
@@ -511,6 +531,7 @@
   /** 精确版上屏 (下载链 / 手动解码走这里) */
   function applyDecoded(img, raw, r) {
     r.precise = true;
+    r.tier = 'exact';
     applyShown(img, raw, r);
   }
 
@@ -522,7 +543,7 @@
      * 又命中同步表 → 又写一次 src → 死循环 (DOM 规范: setAttribute 不做相等短路)。 */
     if (img.dataset.moeScan === 'decoded' && img.dataset.moeUrl === img.getAttribute('src')) return true;
     let raw = img.currentSrc || img.src || '';
-    if (!raw || /^(blob:|data:)/.test(raw)) raw = origUrlFor(img);   // 2026+ blob: 渲染
+    if (!raw || /^(blob:|data:)/.test(raw)) raw = origUrlFor(img) || img.dataset.moeOrig || '';   // 2026+ blob: 渲染 (扫过清理后靠 dataset 回落)
     if (!raw || !isAttachment(raw)) return false;
     const hit = shownSync.get(attachKey(raw));
     if (!hit || !hit.url) return false;
@@ -546,7 +567,7 @@
    *   必须等下一轮扫描 (2.4s) 才继续 → 图多时体感就是"解码很慢"。
    *   改成常驻队列: 每一笔落地立刻补位, 扫描只是往队列里加活。 */
   const decodeQueue = [];    // [{img, raw, orig, dist, at}]
-  const DECODE_WATCHDOG_MS = 20000;
+  const DECODE_WATCHDOG_MS = 120000;   // 旧 20s 会误杀慢网(云端 avif 可能几十秒); 真正卡死由 fetchImg 15s 空闲超时兜底
   /* 【角标时序】主人 2026-12 要求:
    *   查出来是混淆图 → 立刻挂「解码中」(不等解码完成)
    *   超时还没下来 → 换成「解码失败」
@@ -592,9 +613,11 @@
   function dropJob(job) {
     try {
       if (job && job.img && job.img.dataset) {
-        if (job.img.dataset.moeScan === 'pending') {
+        const st = job.img.dataset.moeScan;
+        if (st === 'pending' || st === 'decoding' || st === 'retry') {
           delete job.img.dataset.moeScan;
           delete job.img.dataset.moeScanSrc;
+          delete job.img.dataset.moeT0;
         }
       }
     } catch (e) {}
@@ -746,14 +769,14 @@
     if (loc) {
       const fromLoc = loc.from + (loc.size ? ' ' + Math.round(loc.size / 1024) + 'KB' : '');
       pv = loc.low
-        ? await applyPreviewLow(img, raw, orig, mk, loc.low, fromLoc)
-        : await applyPreviewBytes(img, raw, orig, mk, loc.bytes, fromLoc);
+        ? await applyPreviewLow(img, raw, orig, mk, loc.low, fromLoc, 'local')
+        : await applyPreviewBytes(img, raw, orig, mk, loc.bytes, fromLoc, 'local');
     }
     if (pv && pv.scale <= 1.15) return true;         // 本地就够清 → 不必再要高清
     ok = !!pv;
-    /* ② 原尺寸 avif (~450KB) —— 视觉无损。失败就留着本地那份凑合 */
-    const got = await fetchPreviewSource(img, raw, orig, mk);
-    if (got) { const pv2 = await applyPreviewBytes(img, raw, orig, mk, got.bytes, got.from); if (pv2) ok = true; }
+    /* ② 原尺寸 avif (~450KB) —— 视觉无损。失败就留着本地那份凑合; 绝不回退拉原图 */
+    const got = await fetchPreviewSource(orig, mk);
+    if (got && got.low) { const pv2 = await applyPreviewLow(img, raw, orig, mk, got.low, got.from, 'cloud'); if (pv2) ok = true; }
     return ok;
   }
 
@@ -810,47 +833,77 @@
   }
 
   /** ImageData → 还原图上屏（近似版）; 返回 pv（含 scale）或 null */
-  async function applyPreviewLow(img, raw, orig, mk, low, from) {
-    const pv = Core.decodePreview(low, { w: mk.w, h: mk.h, salt: cfg.salt, tile: cfg.tile || undefined, denoise: cfg.previewDenoise !== false });
+  async function applyPreviewLow(img, raw, orig, mk, low, from, tier) {
+    tier = tier || 'local';
+    /* tile 用 moEg 第 5 字节带出的权威 T (新图); 老图/未知才交给 decodePreview 按比例拟合 */
+    const pv = Core.decodePreview(low, { w: mk.w, h: mk.h, salt: cfg.salt, tile: mk.T || undefined, denoise: cfg.previewDenoise !== false });
     if (!pv || !pv.ok) { stamp('preview', (from || '?') + ':' + (pv && pv.reason)); return null; }
-    const cur = shownSync.get(attachKey(orig));
-    if (cur && cur.precise) return pv;               // 精确版已上屏, 不拿近似版覆盖
+    const key = attachKey(orig);
+    const cur = shownSync.get(key);
+    if (cur && (cur.precise || (cur.tier === 'cloud' && tier !== 'cloud'))) return pv;
     const blob = await FMT.imageDataToBlob(pv, 'image/png');
-    applyShown(img, raw, { url: URL.createObjectURL(blob), width: pv.width, height: pv.height, precise: false, hasMeta: false });
-    const msg = pv.width + 'x' + pv.height + ' S=' + pv.scale.toFixed(2) + ' 源=' + (from || '?') + (pv.denoised ? ' 降噪' : '');
+    const url = URL.createObjectURL(blob);
+    const cur2 = shownSync.get(key);   // await 之后再确认一次, 防 TOCTOU 近似档盖精确/云端档
+    if (cur2 && (cur2.precise || (cur2.tier === 'cloud' && tier !== 'cloud'))) { try { URL.revokeObjectURL(url); } catch (e) {} return pv; }
+    applyShown(img, raw, { url, width: pv.width, height: pv.height, precise: false, tier, hasMeta: false });
+    const msg = pv.width + 'x' + pv.height + ' S=' + pv.scale.toFixed(2) + ' T=' + pv.tile + ' 源=' + (from || '?') + (pv.denoised ? ' 降噪' : '');
     stamp('preview', msg);
     try {
-      previewSeq.push(from || '?');
+      previewSeq.push((from || '?') + ' T=' + pv.tile);
       if (previewSeq.length > 4) previewSeq = previewSeq.slice(-4);
       stamp('previewSeq', previewSeq.join(' → '));
     } catch (e) {}
     return pv;
   }
-  async function applyPreviewBytes(img, raw, orig, mk, bytes, from) {
+  async function applyPreviewBytes(img, raw, orig, mk, bytes, from, tier) {
     let low;
     try { low = await FMT.blobToImageData(new Blob([bytes])); }
     catch (e) { stamp('preview', (from || '?') + ':decode'); return null; }
-    return applyPreviewLow(img, raw, orig, mk, low, from);
+    return applyPreviewLow(img, raw, orig, mk, low, from, tier);
   }
 
-  /** 网络链: 原尺寸 avif (451KB) → webp 有损 (337KB) → 页面缩略图 */
-  async function fetchPreviewSource(img, raw, orig, mk) {
+  /** 网络链: 原尺寸 avif (451KB) → webp 有损 (337KB); 不再回退 CDN 原图。 */
+  async function fetchPreviewOne(orig, mk) {
     for (const ext of ['avif', 'webp']) {
       if (ext === 'avif' && avifBroken) continue;      // 本页已知解不了就省掉这 451KB
-      const u = fastUrlFor(orig, mk.w, mk.h, cfg.tile || undefined, ext);
+      const u = fastUrlFor(orig, mk.w, mk.h, mk.T || undefined, ext);
       if (!u) continue;
       const fr = await fetchImg(u, null, {});
       if (!fr.ok || !fr.bytes || !fr.bytes.length) { stamp('preview', ext + ':' + (fr.error || 'empty')); continue; }
-      try { await FMT.blobToImageData(new Blob([fr.bytes], { type: fr.mime || 'image/' + ext })); }
-      catch (e) { stamp('preview', ext + ':decode'); if (ext === 'avif') avifBroken = true; continue; }
-      return { bytes: fr.bytes, from: ext + ' ' + Math.round(fr.bytes.length / 1024) + 'KB' };
+      try {
+        /* 只解码一次, 直接复用 ImageData 上屏 (旧版先解码校验再解第二遍) */
+        const low = await FMT.blobToImageData(new Blob([fr.bytes], { type: fr.mime || 'image/' + ext }));
+        return { low, from: ext + ' ' + Math.round(fr.bytes.length / 1024) + 'KB' };
+      } catch (e) {
+        stamp('preview', ext + ':decode');
+        if (ext === 'avif') { avifBroken = true; stamp('avifBroken', '1'); }
+      }
     }
-    /* 最后退路: 页面上那张 (糊, 但已经下过) */
-    const tu = /^https?:/i.test(raw) && /discord(app)?\.(net|com)/i.test(raw) ? raw : '';
-    if (!tu) return null;
-    const fr = await fetchImg(tu, null, {});
-    if (!fr.ok || !fr.bytes || !fr.bytes.length) { stamp('preview', 'fetch:' + (fr.error || '?')); return null; }
-    return { bytes: fr.bytes, from: 'page ' + Math.round(fr.bytes.length / 1024) + 'KB' };
+    /* 旧版最后一环取 raw, 但 2026 blob DOM 里 raw 是去参数的 cdn 原图 → 会自动下几 MB 原图。
+     * 违背「原图只在下载时拉」, 删掉: 云端 avif/webp 都失败就保留本地粗解 / 角标失败。 */
+    return null;
+  }
+  const previewInflight = new Map();   // attachKey → Promise: 同一附件多 <img> 并发去重
+  function fetchPreviewSource(orig, mk) {
+    const key = attachKey(orig);
+    if (previewInflight.has(key)) return previewInflight.get(key);
+    const p = fetchPreviewOne(orig, mk).finally(() => { previewInflight.delete(key); });
+    previewInflight.set(key, p);
+    return p;
+  }
+
+  function schedulePreviewRetry(img, orig) {
+    try {
+      const k = attachKey(orig);
+      const f = failCount.get(k) || { n: 0 };
+      f.n++;
+      failCount.set(k, f);
+      const wait = Math.min(60000, 2000 * Math.pow(2, Math.min(5, f.n - 1)));
+      img.dataset.moeScan = 'retry';
+      setTimeout(() => {
+        try { if (img.dataset.moeScan === 'retry') { delete img.dataset.moeScan; delete img.dataset.moeScanSrc; } } catch (e) {}
+      }, wait);
+    } catch (e) {}
   }
 
   async function runDecode(job) {
@@ -862,15 +915,39 @@
       img.dataset.moeScanSrc = raw;
       return;
     }
-    let shown = false;
-    if (cfg.previewDecode !== false) {
-      try { shown = await decodeFast(img, raw, orig); } catch (e) { stamp('preview', 'err:' + (e && e.message)); }
+    /* 关掉「自动还原（视觉无损）」= 完全不自动还原 (options 文案): 不两档也不走原图精确链。 */
+    if (cfg.previewDecode === false) {
+      img.dataset.moeScan = 'off';
+      return;
     }
-    if (shown) { stamp('last', 'shown'); return; }
-    /* 走精确链前再确认一下是不是混淆图 (prefilter 有缓存, 不再发请求):
-     * 确认了就立刻挂「解码中」—— 主人要的是「查过就打标」, 不是等解码完才打。 */
-    try { if (await prefilter(orig) === 'moe') markMoe(img, attachKey(orig)); } catch (e) {}
-    /* 解不出还原图 (非喵图 / 无标记 / 网络失败) → 走精确链 */
+    let shown = false;
+    try { shown = await decodeFast(img, raw, orig); } catch (e) { stamp('preview', 'err:' + (e && e.message)); }
+    if (shown) {
+      failCount.delete(attachKey(orig));
+      stamp('last', 'shown');
+      return;
+    }
+    /* 两档都没出图: 先明确预筛结论, 按结论决定——绝不无条件落回 decodeUrl 拉原图。 */
+    const pre = await prefilter(orig).catch(() => 'retry');
+    if (pre === 'bad-salt') {
+      img.dataset.moeScan = 'bad-salt';
+      tagAvatar(img, 'bad-salt', false);
+      return;
+    }
+    if (pre === 'moe') {
+      /* 已确认是喵图, 但本地粗解和云端细解都没出图: 保留现有画面, 角标按 30s 规则落「解码失败」,
+       * 退避后只重试预览链, 不拉原图精确链。 */
+      markMoe(img, attachKey(orig));
+      schedulePreviewRetry(img, orig);
+      return;
+    }
+    if (pre === 'retry') { schedulePreviewRetry(img, orig); return; }
+    if (pre === 'no') {
+      /* 预筛明确不是喵图 → 一字节整图都不拉 (旧版这里无条件 decodeUrl, 普通图全被白下整份) */
+      img.dataset.moeScan = 'no';
+      return;
+    }
+    /* 只有 legacy (无 moEg 标记但尺寸吻合旧格式) 才走精确链 */
     let r;
     try { r = await decodeUrl(orig); }
     catch (e) {
@@ -890,14 +967,12 @@
         img.dataset.moeScan = 'bad-salt';
         tagAvatar(img, 'bad-salt', false);
       } else if (r.status === 'fetch-fail') {
-        /* 【立刻重签重试一次】超时/403 先别进退避 —— 退避最短也要 2s, 而一次重签往往就成。
-         * 只对「还没重签过」的图做, 避免抖动图无限重试。 */
         const fresh = resignUrl(img, orig);
         let r2 = null;
         if (fresh) {
           const key2 = attachKey(orig);
           cache.delete(key2);
-          prefilterCache.delete(fresh);
+          prefilterCache.delete(attachKey(fresh));
           try { r2 = await decodeUrl(fresh, false, true); } catch (e) { r2 = null; }
           if (r2 && r2.status === 'decoded' && r2.blob) {
             stamp('resign', 'ok');
@@ -905,22 +980,13 @@
             applyDecoded(img, raw, r2);
             return;
           }
-          stamp('resign', 'fail:' + ((r2 && r2.error) || (r2 && r2.status) || '?').toString().slice(0, 60));
+          stamp('resign', 'fail:' + ((r2 && (r2.error || r2.status)) || '?').toString().slice(0, 60));
         }
-        /* 【退避重试】一次失败就永不再试是旧 bug; 但每轮都硬撞也是白烧带宽 (签名过期的图会一直 403)。
-         * 连续失败按 2s→4s→8s… 最多 60s 退避, 成功即清零。 */
-        const k = attachKey(orig);
-        const f = failCount.get(k) || { n: 0 };
-        f.n++;
-        failCount.set(k, f);
-        const wait = Math.min(60000, 2000 * Math.pow(2, Math.min(5, f.n - 1)));
-        img.dataset.moeScan = 'retry';
-        setTimeout(() => {
-          try { if (img.dataset.moeScan === 'retry') { delete img.dataset.moeScan; delete img.dataset.moeScanSrc; } } catch (e) {}
-        }, wait);
+        schedulePreviewRetry(img, orig);
+      } else if (r.status === 'not-moe') {
+        img.dataset.moeScan = 'no';
       } else {
         img.dataset.moeScan = r.status || 'no';
-        // 普通图: 在大图弹窗里就拉原图 (长图不再被降采样糊掉)
         if (img.closest('[class*="carouselModal"], [class*="imageDetails"]')) upgradeFullRes(img);
       }
     } catch (e) { stamp('err', 'apply:' + e.message); }
@@ -963,7 +1029,7 @@
       /* 占位模糊图跳过 (2026+ lazyImg: 占位与真图是两个 <img>, 治占位图会打架) */
       if (/placeholder/i.test(img.className || '')) continue;
       let raw = img.currentSrc || img.src || '';
-      if (!raw || /^(blob:|data:)/.test(raw)) raw = origUrlFor(img);   // 2026+ blob: 渲染
+      if (!raw || /^(blob:|data:)/.test(raw)) raw = origUrlFor(img) || img.dataset.moeOrig || '';   // 2026+ blob: 渲染 (扫过清理后靠 dataset 回落)
       if (!raw) continue;
       if (img.dataset.moeScan === 'decoded') {
         if (img.dataset.moeUrl === img.getAttribute('src')) continue;  // 已接管, 未被覆盖
@@ -1320,7 +1386,11 @@
 
   /* ---------- 右键解码弹窗 ---------- */
   let modal = null;
-  function closeModal() { if (modal) { modal.remove(); modal = null; } }
+  function closeModal() {
+    if (!modal) return;
+    try { (modal.__moeUrls || []).forEach((u) => { try { URL.revokeObjectURL(u); } catch (e) {} }); } catch (e) {}
+    modal.remove(); modal = null;
+  }
   function makeBtn(text, primary) {
     const b = document.createElement('button');
     b.textContent = text;
@@ -1401,7 +1471,8 @@
     const wrap = document.createElement('div');
     wrap.style.cssText = 'display:flex;flex-direction:column;gap:8px;align-items:center;';
     const im = document.createElement('img');
-    im.src = URL.createObjectURL(r.blob);
+    const imUrl = URL.createObjectURL(r.blob);
+    im.src = imUrl;
     im.style.cssText = 'max-width:100%;max-height:66vh;border-radius:var(--radius-sm,8px);';
     const info = document.createElement('div');
     info.style.cssText = 'font:400 12px/16px ' + FONT + ';color:var(--text-muted,#949ba4);';
@@ -1415,6 +1486,7 @@
     };
     const c = makeBtn('关闭'); c.onclick = closeModal;
     openModal('解码结果', wrap, [dl, c]);
+    try { if (modal) modal.__moeUrls = [imUrl]; } catch (e) {}
   }
 
   /* ---------- 主世界事件 ---------- */
@@ -1480,10 +1552,14 @@
       if (!msg) return;
       if (msg.action === 'decode-url') { decodeUrlModal(msg.url); sendResponse({ ok: true }); return true; }
       if (msg.action === 'scan-all') {
-        // 强制重扫: 清标记 + 清缓存
-        cache.clear();
-        prefilterCache.clear();
-        document.querySelectorAll('img[data-moe-scan]').forEach((i) => { delete i.dataset.moeScan; delete i.dataset.moeScanSrc; });
+        // 强制重扫: 清标记 + 清全部缓存表 (旧版只清两张, shownSync 会把旧图立刻套回来)
+        try { for (const rec of shownSync.values()) if (rec.url) URL.revokeObjectURL(rec.url); } catch (e) {}
+        cache.clear(); prefilterCache.clear(); markerCache.clear(); fullBytes.clear();
+        shownSync.clear(); failCount.clear(); moeKnown.clear(); previewInflight.clear();
+        document.querySelectorAll('img[data-moe-scan]').forEach((i) => {
+          delete i.dataset.moeScan; delete i.dataset.moeScanSrc; delete i.dataset.moeUrl; delete i.dataset.moeTier;
+          delete i.dataset.moeApprox; delete i.dataset.moeT0;
+        });
         scanImages();
         sendResponse({ ok: true });
         return true;
@@ -1869,6 +1945,7 @@
       cb.style.cssText = 'width:16px;height:16px;accent-color:var(--brand-500,#5865f2);cursor:pointer;';
       const th = document.createElement('img');
       th.src = im.currentSrc || im.src;                  // 已解码的就是 blob, 普通图就是 CDN 缩图
+      th.dataset.moeUrl = th.src;                        // 让 revokeIfUnused 看见弹窗里的引用, 防止升级时被撤掉裂图
       th.style.cssText = 'width:120px;height:120px;object-fit:cover;border-radius:var(--radius-xs,4px);' +
         'box-shadow:var(--shadow-border);';
       const cap = document.createElement('div');
@@ -2787,15 +2864,27 @@
    *   加上下载+解码, 人眼就是「没自动」。
    * 改成 MutationObserver 即时触发 + 定时轮询兜底(处理重渲染/满屏情况)。
    * -------------------------------------------------- */
+  let cfgSigPrev = null;
   async function syncCfg() {
-    Object.assign(cfg, await storageGet());
+    const next = await storageGet();
+    const sig = [next.salt || '', next.tile || 0, next.previewDenoise !== false ? 1 : 0, next.losslessExact !== false ? 1 : 0].join('|');
+    const changed = cfgSigPrev !== null && cfgSigPrev !== sig;
+    cfgSigPrev = sig;
+    Object.assign(cfg, next);
+    if (changed) {
+      /* salt/tile/降噪 改了 → 预筛/标记/精确缓存全部作废, 让页面图重新走两档 (不撤已上屏的 objectURL) */
+      prefilterCache.clear(); markerCache.clear(); cache.clear(); fullBytes.clear(); failCount.clear(); moeKnown.clear();
+      try { document.querySelectorAll('img[data-moe-scan]').forEach((i) => { if (i.dataset.moeScan !== 'decoded') { delete i.dataset.moeScan; delete i.dataset.moeScanSrc; } }); } catch (e) {}
+      try { scanImages(); } catch (e) {}
+    }
     stamp('cfg', 'en=' + cfg.enabled + ' auto=' + cfg.autoDecode + ' badge=' + cfg.badge + ' 还原=' + (cfg.previewDecode !== false ? 'on' : 'off') + ' T=' + (cfg.tile || 'auto') + ' salt=' + (cfg.salt ? 'yes' : 'no'));
     window.postMessage({ __moe: 1, cfg: { enabled: cfg.enabled, tile: cfg.tile, salt: cfg.salt, maxDim: cfg.maxDim, skipAnimated: cfg.skipAnimated, nsfwOnly: cfg.nsfwOnly, nsfwThreshold: cfg.nsfwThreshold, reviewMode: cfg.reviewMode } }, '*');
   }
   function loop() {
     try {
       detectMyId(); scanImages();
-      if (domDirty) { retagAll(); domDirty = false; }
+      const swept = sweepDecodeBadges();   // 频道静止时也要把超 30s 的「解码中」翻成「解码失败」
+      if (domDirty || swept) { retagAll(); domDirty = false; }
       badgeComposerPreviews();
       /* 名单不需要每轮都重扫 (80 条消息的 DOM), 2.4s 一次就够;
        * chip 转换很轻 (输入拢一共几张), 每轮都跑。 */
@@ -2908,7 +2997,7 @@
           const img = e.target && e.target.closest ? e.target.closest('img[src]') : null;
           if (!img) { lp = null; return; }
           let raw = img.currentSrc || img.src || '';
-          if (!raw || /^(blob:|data:)/.test(raw)) raw = origUrlFor(img);   // 2026+ blob: 渲染
+          if (!raw || /^(blob:|data:)/.test(raw)) raw = origUrlFor(img) || img.dataset.moeOrig || '';   // 2026+ blob: 渲染 (扫过清理后靠 dataset 回落)
           if (!raw || !isAttachment(raw)) { lp = null; return; }
           cancel();
           lp = { fired: false, t: setTimeout(() => { lp.fired = true; decodeUrlModal(raw); }, 550) };

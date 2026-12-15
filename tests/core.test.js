@@ -48,7 +48,8 @@ test('moEg 标记块: 写入 → 只读前 128 字节即可识别', () => {
   const head = marked.slice(0, 128);
   const mk = core.pngReadMarker(head, '');
   assert.ok(mk, '前128字节能读到标记');
-  assert.strictEqual(mk.B, 16);
+  assert.strictEqual(mk.B, 8);
+  assert.strictEqual(mk.T, enc.meta.T, 'moEg 第5字节携带权威 tile');
   assert.strictEqual(mk.w, 200);
   assert.strictEqual(mk.h, 140);
   assert.strictEqual(mk.saltOk, true);

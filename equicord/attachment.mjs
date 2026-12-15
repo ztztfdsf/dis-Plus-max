@@ -1,5 +1,5 @@
 import core from './engine.mjs';
-import { decodeFile, previewBlob, maxBytes } from './media.mjs';
+import { decodeFile, previewBlob, previewPixels, maxBytes } from './media.mjs';
 
 // Only consider the original of an attachment the host gave this specific message.
 export function attachmentSource(a, channel) {
@@ -17,32 +17,94 @@ function readError(status) {
     return error;
 }
 const policy = { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error' };
-// Normal PNGs cost a prefix, even if an origin ignores Range. Never buffer an unbounded body.
-export async function readCarrier(url, salt, signal, get = fetch, onMarker = null) {
-    let response = await get(url, { ...policy, signal, headers: { Range: 'bytes=0-127' } });
+let avifBroken = false;
+
+/** 只取前 128 字节读 moEg 标记 (w/h/saltOk/权威 tile T)。不拉原图。 */
+export async function peekMarker(url, salt, signal, get = fetch) {
+    const response = await get(url, { ...policy, signal, headers: { Range: 'bytes=0-127' } });
     if (!response.ok || !response.body) throw readError(response.status);
-    const partial = response.status === 206;
-    let reader = response.body.getReader(), chunks = [], total = 0;
-    async function next() {
-        const { value, done } = await reader.read();
-        if (!done) { total += value.byteLength; if (total > maxBytes) throw Error('附件超过本地处理上限'); chunks.push(value); }
-        return !done;
-    }
+    const reader = response.body.getReader();
+    const buf = new Uint8Array(128); let pos = 0;
     try {
-        while (total < 128 && await next()) { /* split network chunks */ }
-        const prefix = new Uint8Array(Math.min(total, 128)); let pos = 0;
-        for (const c of chunks) { const n = Math.min(c.length, prefix.length - pos); prefix.set(c.subarray(0, n), pos); pos += n; if (pos === prefix.length) break; }
-        if (!core.pngMarkerPayload(prefix) || core.pngReadMarker(prefix, salt)?.saltOk === false) return null;
-        if (onMarker) { const marker = core.pngReadMarker(prefix, salt); if (marker) onMarker(marker); }
-        if (partial) {
-            await reader.cancel(); reader.releaseLock(); reader = null;
-            response = await get(url, { ...policy, signal });
-            if (response.status !== 200 || !response.body) throw readError(response.status);
-            reader = response.body.getReader(); chunks = []; total = 0;
+        while (pos < 128) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            const n = Math.min(value.length, 128 - pos);
+            buf.set(value.subarray(0, n), pos); pos += n;
         }
-        while (await next()) { /* bounded above */ }
-        return new Blob(chunks, { type: 'image/png' });
-    } finally { if (reader) { try { await reader.cancel(); } finally { reader.releaseLock(); } } }
+    } finally { try { await reader.cancel(); } catch (e) {} }
+    if (pos < 33 || !core.pngMarkerPayload(buf.subarray(0, pos))) return null;
+    return core.pngReadMarker(buf.subarray(0, pos), salt);
+}
+
+/** 第二档「云端预览细解」: 向 Discord 媒体代理要【编码图原尺寸】avif (~451KB) → webp (~337KB)。
+ *  S=1 时 decodePreview 走置换双射快路径, 视觉无损; 逐像素精确原图只在点下载时才拉。 */
+async function cloudPreview(orig, marker, salt, signal) {
+    const T = marker.T || core.v3TileSize(marker.w, marker.h);
+    const F = core.V3_FRAME || 12;
+    const encW = Math.ceil(marker.w / T) * T + 2 * F;
+    const encH = Math.ceil(marker.h / T) * T + 2 * F;
+    for (const ext of ['avif', 'webp']) {
+        if (ext === 'avif' && avifBroken) continue;
+        let u;
+        try {
+            u = new URL(orig);
+            if (!/^cdn\.discordapp\.com$/i.test(u.hostname)) return null;
+            u.hostname = 'media.discordapp.net';
+            u.searchParams.set('width', String(encW));
+            u.searchParams.set('height', String(encH));
+            u.searchParams.set('format', ext);
+            for (const q of ['quality', 'animated', 'size']) u.searchParams.delete(q);
+        } catch { return null; }
+        let res;
+        try { res = await fetch(u.href, { ...policy, signal }); }
+        catch (e) { if (e?.name === 'AbortError') throw e; continue; }
+        if (!res.ok) continue;
+        const blob = await res.blob();
+        if (!blob.size || blob.size > maxBytes) continue;
+        try {
+            const pv = await previewBlob(blob, { w: marker.w, h: marker.h, salt, tile: marker.T || undefined });
+            if (pv) return pv;
+        } catch (e) { if (e?.name === 'AbortError') throw e; }
+        if (ext === 'avif') avifBroken = true;
+    }
+    return null;
+}
+
+/** 第一档「本地粗解」: 屏幕上已有的本地缩略图/缓存字节, 零下载。
+ *  blob:/data: 同源图 → canvas 直读像素 (避开 fetch(blob:) 受页面 CSP connect-src 限制);
+ *  http 缩略图 → fetch cache:'force-cache' 复用已下过的那份。 */
+async function localPreview(img, marker, salt, signal) {
+    const s = img.currentSrc || img.src;
+    const opts = { w: marker.w, h: marker.h, salt, tile: marker.T || undefined };
+    if (!s || !/^(https?:|blob:|data:)/i.test(s)) return null;
+    try {
+        const w = img.naturalWidth || 0, h = img.naturalHeight || 0;
+        if (w > 0 && h > 0 && /^(blob:|data:)/i.test(s)) {
+            const c = document.createElement('canvas'); c.width = w; c.height = h;
+            const g = c.getContext('2d', { willReadFrequently: true });
+            g.drawImage(img, 0, 0, w, h);
+            return await previewPixels(g.getImageData(0, 0, w, h), opts);
+        }
+    } catch (e) { if (e?.name === 'AbortError') throw e; }
+    try {
+        const res = await fetch(s, { ...policy, cache: 'force-cache', signal });
+        if (!res.ok) return null;
+        const blob = await res.blob();
+        if (!blob.size || blob.size > maxBytes) return null;
+        return await previewBlob(blob, opts);
+    } catch (e) { if (e?.name === 'AbortError') throw e; return null; }
+}
+
+/** 点「下载」才拉逐像素精确原图 (整份 PNG → 无损还原)。 */
+export async function downloadExact(message, a, salt) {
+    const url = attachmentSource(a, String(message.channel_id));
+    if (!url) throw Error('这不是 MoeGuard 附件');
+    const res = await fetch(url.href, { ...policy });
+    if (!res.ok) throw readError(res.status);
+    const blob = await res.blob();
+    if (!blob.size || blob.size > maxBytes) throw Error('附件大小超出上限');
+    return decodeFile(blob, salt);
 }
 
 const queue = new Set(); let running = 0;
@@ -104,50 +166,41 @@ export function bindAttachment(mark, message, a, salt, onPaint) {
         if (stopped) return;
         if (img && state?.img === img && state.native === img.src) return;
         clear(); if (!img) return;
-        const s = { img, native: img.src, abort: new AbortController(), started: false, inside: false, entry: 0, tries: 0, object: null, undo: null, precise: false };
+        const s = { img, native: img.src, abort: new AbortController(), started: false, inside: false, entry: 0, tries: 0, object: null, undo: null };
         const live = () => state === s && img.isConnected && mark.isConnected && sameRow() && tileFor(row, url) === img && img.src === s.native;
         s.run = async () => {
             if (!live() || s.started || !s.inside) return;
             s.started = true; ++s.tries; const entry = s.entry;
-            // 两档: ① 本地缩略图预览解码 (屏幕上已在的那份字节, 零下载) 立刻上屏
-            //       ② 原图字节到了再换成逐像素精确版
             function present(object, kind) {
-                if (s.object) URL.revokeObjectURL(s.object);
+                if (s.object) { try { URL.revokeObjectURL(s.object); } catch (e) {} }
                 if (s.undo) { s.undo(); s.undo = null; }
                 s.object = object; s.undo = paint(img, object); onPaint(object, kind);
             }
-            const preview = (marker) => {
-                if (!marker || !marker.saltOk || !(marker.w > 0) || !(marker.h > 0)) return;
-                Promise.resolve().then(async () => {
-                    if (!live() || s.abort.signal.aborted) return;
-                    const thumb = img.currentSrc || img.src;
-                    if (!thumb || !/^(https?:|blob:|data:)/i.test(thumb)) return;
-                    const res = await fetch(thumb, { ...policy, signal: s.abort.signal });
-                    if (!res.ok || !live()) return;
-                    const bytes = await res.blob();
-                    const pv = await previewBlob(bytes, { w: marker.w, h: marker.h, salt });
-                    if (!pv || !live() || s.precise) return;
-                    const object = URL.createObjectURL(pv.blob);
-                    if (!live() || s.precise) { URL.revokeObjectURL(object); return; }
-                    present(object, 'preview');
-                }).catch(() => {});   // 预览档失败不影响精确档
-            };
-            let blob;
-            try { blob = await readCarrier(url.href, salt, s.abort.signal, fetch, preview); }
-            catch (e) {
+            try {
+                // ⓪ 预筛: 只看 128 字节标记, 不拉原图
+                const marker = await peekMarker(url.href, salt, s.abort.signal);
+                if (!live() || !marker || !marker.saltOk || !(marker.w > 0) || !(marker.h > 0)) return;
+                // ① 本地粗解 (屏幕上已有字节, 零下载) 立刻上屏 → 角标「解码中」
+                let localPv = null;
+                try { localPv = await localPreview(s.img, marker, salt, s.abort.signal); }
+                catch (e) { if (e?.name === 'AbortError') throw e; }
+                if (localPv && live() && !s.abort.signal.aborted) {
+                    present(URL.createObjectURL(localPv.blob), localPv.scale <= 1.15 ? 'fine' : 'preview');
+                }
+                if (localPv && localPv.scale <= 1.15) return;
+                // ② 云端预览细解 (原尺寸 avif → webp, 视觉无损) → 角标「已解码」; 失败保留本地糙解
+                const cloudPv = await cloudPreview(url.href, marker, salt, s.abort.signal);
+                if (!live() || s.abort.signal.aborted) return;
+                if (cloudPv) present(URL.createObjectURL(cloudPv.blob), 'fine');
+                else if (!localPv) onPaint(null, 'failed');
+            } catch (e) {
                 if (live() && !s.abort.signal.aborted && s.tries < 3 && (e?.retryable || e instanceof TypeError)) {
                     s.started = false;
-                    if (s.inside && s.entry !== entry) queue.add(s);
-                }
+                    if (s.inside) { queue.add(s); }   // 还可见就排队再试 (退避交给 pump 轮次)
+                    else if (s.entry !== entry) queue.add(s);
+                } else if (live() && !s.object) onPaint(null, 'failed');
                 throw e;
             }
-            if (!blob || !live()) return;
-            const out = await decodeFile(blob, salt); if (!live()) return;
-            const image = new Image(); const object = URL.createObjectURL(out); image.src = object;
-            try { await image.decode(); } catch (e) { URL.revokeObjectURL(object); throw e; }
-            if (!live()) { URL.revokeObjectURL(object); return; }
-            s.precise = true;
-            present(object, 'full');
         };
         state = s; io.observe(img);
     }

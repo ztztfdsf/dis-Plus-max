@@ -1018,3 +1018,16 @@ sha256 逐字节相同），所以上面 Chrome 段的四个修复在 Edge 上�
 - 顺带：若页面某天不走 blob、直接显示 http 缩略图，`localBytes()` 现在会把「当前显示的那张 img URL」作为 force-cache 源（此前只认 raw 原图 URL 且要求资源时间线命中，时间线被清/溢出时会误跳过本地档）。
 - 诊断面板新增 `previewSeq`（最近 4 次上屏源，例如 `blob → avif 451KB`），可一眼确认本地档确实先上了再被高清档替换。
 - 安卓：设置入口不再覆盖任何原生选项——在「账户设置」分区首项（帐户/Account）之前独立插入一行 MoeGuard（RN ReactViewGroup 的 onLayout 是空实现，addView 后自己 measure/layout，并用 translationY 把锚点及以下行下移、ScrollView 底部 padding 补滚动范围，RN 重排后自动 reapply）；「剪辑片段/Clips」文本只作为设置页渲染的触发信号。`android/java/moe/NativeControls.java`、`MoeSettings.java`（VERSION 3.9.8）。
+
+## 3.9.9
+- 五路子代理审查后统一收图口径为「本地粗解 → 云端预览细解」；审查总档 docs/多端两档链路审查.md。
+- 浏览器（Chrome/Edge/Firefox/userscript）：
+  - 修普通图仍预发整图下载（decodeUrl 先等预筛结论；预筛 no/bad-salt 直接返回；runDecode 只有 legacy 走精确链）。
+  - 关掉「自动还原（视觉无损）」不再落原图精确链（真正不自动还原）。
+  - 修云端回退最后一环是 CDN 原图 PNG（删掉该回退；失败保留本地粗解/角标失败）。
+  - moEg 第 5 字节携带权威 tile T（tileCode(T)=log2(T)+1，payload 仍 11 字节旧端可忽略）；fastUrlFor/decodePreview 用 mk.T，tile 不一致不再乱码。
+  - 云端字节只解码一次复用 ImageData；同附件 in-flight 去重；同附件多个 <img>（大图弹窗）按 local<cloud<exact 升级传播；applyPreviewLow await 后二次确认防近似盖精确。
+  - watchdog 20s→120s，dropJob 清全部非终态；角标 30s 超时每轮 loop 都检查；prefilterCache 删除键改 attachKey；scan-all 清全部缓存表；dataset.moeOrig 回落进入正文（油猴不再单独补丁）；closeModal 回收 objectURL；下载弹窗缩略图标 moeUrl 防误撤。
+- Equicord：新增「云端预览细解」——128B peekMarker（Range，不拉原图）→ 本地 canvas/force-cache 粗解预览（角标 解码中）→ media 代理原尺寸 avif→webp 细解（S=1 视觉无损，角标 已解码）；avif 失败置 avifBroken；点下载才 downloadExact 拉原图精确解码；角标新增 解码失败。file-media.js 新增 previewPixels，previewBlob 支持 tile。
+- Android：落地两档——MoeCore.java 移植 decodePreview/readMarker（与 JS CRC32 逐条对拍一致）；新增 CloudImage（128B prefilter、原尺寸 avif→webp、avifBroken、downloadToFile）；LocalImage 新增 preview/viewFromBitmap/output 哈希掺 salt/exactFromUrl；ViewportImages 状态机（预筛/本地粗解/云端细解、允许二次替换、三态角标）；撤掉 wk/d.smali 强制剥参数那 7 行；DecodedDownload 点下载才拉原图精确解码；MoeSettings/MoeStore 新增 previewDecode/previewDenoise 开关、tile 滑条改 2 幂档位（0/64/128/256/512/1024）；MoeHook.maybeTransform 改读 MoeStore（修 tile/maxDim/总开关不生效）。
+- 协议：encodeImageV3 校验 tile 必须 2 幂且尺寸 ≤65535；moEg T 与 JS/Android 统一；tests/core.test.js 更新 69/69。

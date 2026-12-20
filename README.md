@@ -69,4 +69,8 @@ node tests/upload-lifecycle.test.cjs  # 上传放行与失败回退
 
 ## 许可
 
-GPL-3.0。算法与实现说明见 [CHANGELOG.md](CHANGELOG.md) 和源码。
+MIT + NO CLAUDE License（MITNC-1.0），完整条款见 [LICENSE](LICENSE)。
+
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
+算法与实现说明见 [CHANGELOG.md](CHANGELOG.md) 和源码。

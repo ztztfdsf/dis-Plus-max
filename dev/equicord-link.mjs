@@ -25,7 +25,8 @@ if(r.error || r.status!==0) throw Error(`host link failed: ${run}\n`+(r.error?.m
 const meta=JSON.parse(fs.readFileSync(path.join(run,'meta.json'),'utf8'));
 const files=Object.keys(meta.inputs).map(s=>s.replaceAll('\\','/'));
 const required=['src/api/ChatButtons.tsx','src/api/Settings.ts','src/utils/types.ts','src/webpack/common/index.ts',
-    'src/webpack/common/utils.ts','scripts/build/inject/react.mjs','moeGuard/index.tsx','moeGuard/message.mjs','moeGuard/media.mjs'];
+    'src/webpack/common/utils.ts','scripts/build/inject/react.mjs','moeGuard/index.tsx','moeGuard/message.mjs','moeGuard/media.mjs',
+    'moeGuard/drafts.ts','moeGuard/receive-worker.mjs','moeGuard/viewer.mjs'];
 const missing=required.filter(s=>!files.some(f=>f.endsWith(s)));
 fs.writeFileSync(path.join(run,'coverage.json'),JSON.stringify({hostVersion:pkg.version,esbuild:version,inputs:files.length,required,missing},null,2));
 if(missing.length)throw Error('compiled without linking host sources: '+missing.join(', '));

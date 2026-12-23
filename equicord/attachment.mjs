@@ -1,14 +1,103 @@
 import core from './engine.mjs';
 import { decodeFile, previewBlob, previewPixels, maxBytes } from './media.mjs';
 
+// Discord 把链接抓成嵌入图后，图片地址是 images-ext-N.discordapp.net/external/<sig>/https/cdn.discordapp.com/attachments/...
+// 先还原成目标 URL（支持 ':' '/' '?' '&' 被百分号编码的写法）。
+export function canonicalEmbeddedUrl(input) {
+    let s = String(input || '').trim();
+    for (let depth = 0; depth < 4; depth++) {
+        let url; try { url = new URL(s); } catch { break; }
+        if (!/^images-ext-\d+\.discordapp\.net$/i.test(url.hostname)) break;
+        const m = url.pathname.match(/^\/external\/[^/]+\/(.+)$/i); if (!m) break;
+        let decoded; try { decoded = decodeURIComponent(m[1]); } catch { decoded = m[1]; }
+        /* Discord 有时把代理查询串编码成 /external/<签名>/%3Fsize%3D44/https/... 的一段 */
+        const sm = decoded.match(/^(?:\?([^/]*))?\/?(https?)(?::\/+|\/+)(.*)$/i); if (!sm || !sm[3]) break;
+        const tail = sm[3];
+        const qi = tail.indexOf('?');
+        const pathPart = qi < 0 ? tail : tail.slice(0, qi);
+        const qparts = [sm[1] || '', qi < 0 ? '' : tail.slice(qi + 1), url.search ? url.search.slice(1) : ''];
+        const seen = new Set(), qs = [];
+        for (const part of qparts) for (const item of (part || '').split('&')) { if (item && !seen.has(item)) { seen.add(item); qs.push(item); } }
+        const next = sm[2].toLowerCase() + '://' + pathPart + (qs.length ? '?' + qs.join('&') : '');
+        if (!next || next === s) break;
+        s = next;
+    }
+    return s;
+}
+
+/** 外站链接图的 images-ext 代理地址 → 去掉缩放参数的代理原图 URL（代理返回外站原始 PNG）。
+ *  Discord 附件代理 (目标仍是 cdn/media.discordapp) 不走这条，仍还原成 CDN 原地址。 */
+function proxyOriginalUrl(input) {
+    try {
+        const raw = new URL(String(input || '').trim());
+        if (!/^images-ext-\d+\.discordapp\.net$/i.test(raw.hostname)) return null;
+        const target = new URL(canonicalEmbeddedUrl(input));
+        if (/(^|\.)discordapp\.(com|net)$/i.test(target.hostname)) return null;
+        raw.search = '';
+        return raw;
+    } catch { return null; }
+}
+
 // Only consider the original of an attachment the host gave this specific message.
 export function attachmentSource(a, channel) {
-    if (!a || !/^\d+$/.test(a.id) || !/^\d+$/.test(channel) || a.spoiler || a.flags || /^SPOILER_/i.test(a.filename || '') || !/\.png$/i.test(a.filename || '') || !(a.size > 0 && a.size <= maxBytes)) return null;
+    if (!a || a.spoiler || a.flags || /^SPOILER_/i.test(a.filename || '')) return null;
+    const extProxy = proxyOriginalUrl(a.url);
+    if (extProxy) return extProxy;
+    if (!/^\d+$/.test(a.id) || !/^\d+$/.test(channel) || !/\.png$/i.test(a.filename || '') || !(a.size > 0 && a.size <= maxBytes)) return null;
     try {
-        const u = new URL(a.url);
+        const u = new URL(canonicalEmbeddedUrl(a.url));
         if (u.origin !== 'https://cdn.discordapp.com' || u.username || u.password || !u.pathname.startsWith(`/attachments/${channel}/${a.id}/`) || u.pathname.split('/').length !== 5) return null;
         return u;
     } catch { return null; }
+}
+
+/** 嵌入图 (message.embeds[].image/thumbnail) 若指向本会话的 MoeGuard 附件，合成一条附件记录。 */
+function embedAttachment(embed, channel, seen) {
+    if (!embed || !/^\d+$/.test(channel)) return null;
+    for (const media of [embed.image, embed.thumbnail, embed.video]) {
+        if (!media) continue;
+        const raw = media.url || media.proxy_url || '';
+        const extProxy = proxyOriginalUrl(raw);
+        if (extProxy) {
+            const target = new URL(canonicalEmbeddedUrl(raw));
+            const base = decodeURIComponent(target.pathname.split('/').filter(Boolean).pop() || '');
+            if (!base) continue;
+            const filename = (/\.png$/i.test(base) ? base : base + '.png');
+            const id = 'ext:' + target.hostname + target.pathname;
+            if (seen.has(id)) continue;
+            seen.add(id);
+            return { id, filename, size: 1, url: extProxy.href, ext: true };
+        }
+        let u; try { u = new URL(canonicalEmbeddedUrl(raw)); } catch { continue; }
+        if (u.origin !== 'https://cdn.discordapp.com' || u.username || u.password) continue;
+        const parts = u.pathname.split('/');
+        if (parts.length !== 5 || parts[1] !== 'attachments' || parts[2] !== channel) continue;
+        const id = parts[3], filename = decodeURIComponent(parts[4] || '');
+        if (!/^\d+$/.test(id) || !/\.png$/i.test(filename) || /^SPOILER_/i.test(filename)) continue;
+        if (seen.has(id) || seen.has(u.pathname)) continue;
+        seen.add(id); seen.add(u.pathname);
+        return { id, filename, size: 1, url: u.href };
+    }
+    return null;
+}
+
+/** 消息里需要处理的附件：原生 attachments + 链接嵌入图。 */
+export function messageAttachments(message) {
+    const channel = String(message?.channel_id || '');
+    const out = [];
+    const seen = new Set();
+    for (const a of message?.attachments || []) {
+        if (!attachmentSource(a, channel)) continue;
+        if (seen.has(a.id)) continue;
+        let p = ''; try { p = new URL(attachmentSource(a, channel).href).pathname; } catch {}
+        if (p && seen.has(p)) continue;
+        seen.add(a.id); if (p) seen.add(p); out.push(a);
+    }
+    for (const e of message?.embeds || []) {
+        const a = embedAttachment(e, channel, seen);
+        if (a) out.push(a);
+    }
+    return out;
 }
 
 function readError(status) {
@@ -40,6 +129,20 @@ export async function peekMarker(url, salt, signal, get = fetch) {
 /** 第二档「云端预览细解」: 向 Discord 媒体代理要【编码图原尺寸】avif (~451KB) → webp (~337KB)。
  *  S=1 时 decodePreview 走置换双射快路径, 视觉无损; 逐像素精确原图只在点下载时才拉。 */
 async function cloudPreview(orig, marker, salt, signal) {
+    /* 外站嵌入图：images-ext 代理支持 format=webp 原尺寸输出 (3608×5144 实测 1.8MB，
+     * 对比原始 PNG 24MB)，尺寸与编码图一致 → decodePreview 走 S=1 双射快路径，肉眼无损。 */
+    try {
+        const eu = new URL(orig);
+        if (/^images-ext-\d+\.discordapp\.net$/i.test(eu.hostname)) {
+            eu.search = '';
+            eu.searchParams.set('format', 'webp');
+            const res = await fetch(eu.href, { ...policy, signal });
+            if (!res.ok) return null;
+            const blob = await res.blob();
+            if (!blob.size || blob.size > maxBytes) return null;
+            return await previewBlob(blob, { w: marker.w, h: marker.h, salt, tile: marker.T || undefined });
+        }
+    } catch (e) { if (e?.name === 'AbortError') throw e; return null; }
     const T = marker.T || core.v3TileSize(marker.w, marker.h);
     const F = core.V3_FRAME || 12;
     const encW = Math.ceil(marker.w / T) * T + 2 * F;
@@ -121,18 +224,33 @@ function scrollRoot(el) {
     for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) if (/auto|scroll/.test(getComputedStyle(p).overflowY) && p.clientHeight) return p;
     return null;
 }
+function sameTarget(candidate, targetUrl) {
+    try {
+        const raw = new URL(candidate);
+        if (raw.hostname === targetUrl.hostname && raw.pathname === targetUrl.pathname) return true;
+        const c1 = new URL(canonicalEmbeddedUrl(candidate));
+        const c2 = new URL(canonicalEmbeddedUrl(targetUrl.href));
+        return c1.hostname === c2.hostname && c1.pathname === c2.pathname;
+    } catch { return false; }
+}
 function tileFor(row, u) {
     const matches = [];
     for (const link of row.querySelectorAll('a[href]')) {
-        let path; try { const x = new URL(link.href); if (!['https://cdn.discordapp.com','https://media.discordapp.net'].includes(x.origin)) continue; path = x.pathname; } catch { continue; }
-        if (path !== u.pathname) continue;
+        if (!sameTarget(link.href, u)) continue;
         for (let el = link; el && el !== row; el = el.parentElement) {
             if (el.querySelectorAll('a[href]').length > 1) break;
             const imgs = el.querySelectorAll('img');
             if (imgs.length) { if (imgs.length === 1 && !imgs[0].closest('[class*="spoiler" i],[class*="obscur" i],[data-spoiler],[aria-hidden="true"]')) matches.push(imgs[0]); break; }
         }
     }
-    return matches.length === 1 ? matches[0] : null;
+    if (matches.length === 1) return matches[0];
+    // 链接嵌入图不一定包在 <a> 里：直接按 <img> 的当前地址/代理地址认。
+    const direct = [];
+    for (const im of row.querySelectorAll('img')) {
+        if (im.closest('[class*="spoiler" i],[class*="obscur" i],[data-spoiler],[aria-hidden="true"]')) continue;
+        if (sameTarget(im.currentSrc || im.src || '', u)) direct.push(im);
+    }
+    return direct.length === 1 ? direct[0] : null;
 }
 
 // Paint on the existing replaced element: its source, intrinsic size, focus target, rounded

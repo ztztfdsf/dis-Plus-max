@@ -11,6 +11,27 @@ Firefox 用非持久 event page），油猴版则是同一份内核换成 `GM_*`
 
 ---
 
+## v4.0.4 — 外站链接图预览缩到 1.8MB（原尺寸 webp），下载才拉无损
+
+- `images-ext` 代理支持 `format=webp` 原尺寸输出：3608×5144 实测 1.8MB（对比 PNG 24.4MB），尺寸与编码图一致 → `decodePreview` 走 S=1 双射快路径，肉眼无损。
+- 下载/手动精确解码时改用 `format=webp&quality=lossless`（实测 VP8L 13.7MB，对比 PNG 24.4MB，逐字节无损），代理忽略时回落 PNG。
+- 修普通图/喵图“显示已下载但找不到文件”：改为内容脚本直接 `<a download>` + blob URL 触发浏览器下载（不再转 dataURL 交给后台 `downloads.download`，Firefox 下会静默失败）；普通图若页面 src 是 `blob:` 会先从锚点反查 CDN 原始地址再取字节。
+- Equicord：嵌入图支持外站 images-ext 代理（`message.embeds` image/thumbnail/video），预览走代理 `format=webp` 原尺寸视觉无损，点下载才拉原图精确解码。
+- Android：版本升 4.0.4；外站嵌入图（`images-ext` 目标非 Discord 域名）已识别并接入解码/下载；设置入口改为账户设置分区独立插入行，普通图下载只接管喵图并交还原生下载；真机已装机验证打开无崩溃。
+
+## v4.0.3 — 外站链接嵌入图走 images-ext 代理原图取回（Firefox 可用）
+
+- `images-ext-N.discordapp.net/external/<签名>/https/<外站地址>` 的目标不在 Discord 域名下，以前 `isAttachment` 只认 `/attachments/`，整类链接图被 `skip`。
+- 不能直连外站：Firefox 内容脚本受页面 CSP 限制，扩展后台又没外站 host 权限（双 `NetworkError`）。改走 Discord 自己的 `images-ext` 代理：去掉 `width/height` 等缩放参数，代理返回外站原始 PNG（实测 3608×5144 / 24.4MB），且在 host 权限与 CSP 白名单内、支持 Range 预筛。
+- 解码链：`images-ext` 原图 → 精确解码；无 media 代理 avif/webp 档，外站图直接走精确链。
+
+## v4.0.1 — 嵌入图（images-ext 代理）全端识别
+
+- Discord 把外链抓成嵌入图后，地址会变成 `images-ext-N.discordapp.net/external/<签名>/<编码后的目标地址>`；以前只认 `/attachments/`，这类图在浏览器 / 油猴 / Equicord / 安卓都会被跳过。
+- 浏览器/油猴内容脚本新增 `canonicalEmbedded`，把代理地址还原成目标附件地址并兼容 `%3F` 编码查询段；扫描、预览、精确解码、角标、下载都接入。
+- Equicord 同步支持嵌入图 URL 与 `message.embeds` 的 image/thumbnail/video 记录。
+- 安卓端新增 `MoeUrls` 并接入 key / 绑定 / 预筛 / 云端解密 / 下载 / `stripImageParams`。
+
 ## v3.9.1 — 查出来就挂「解码中」，超时换「解码失败」
 
 > 主人的话：「查过后直接打解码中的角标，超时了就换成解码失败」。

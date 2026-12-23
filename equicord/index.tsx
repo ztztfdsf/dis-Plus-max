@@ -62,13 +62,13 @@ const Tools: ChatBarButtonFactory = ({ channel, isMainChat, disabled, type }) =>
         }}/></>;
 };
 
-type AttachedMessage = { id: string; channel_id: string; attachments: readonly unknown[] };
+type AttachedMessage = { id: string; channel_id: string; attachments: readonly unknown[]; embeds?: readonly unknown[] };
 function Received({ message }: { message: AttachedMessage }) {
     const marker = React.useRef<HTMLSpanElement>(null);
     const { salt } = settings.use(['salt']);
     React.useLayoutEffect(() => {
         if (marker.current) return bindMessage(marker.current, message, salt);
-    }, [message.id, message.channel_id, message.attachments, salt]);
+    }, [message.id, message.channel_id, message.attachments, message.embeds, salt]);
     return <span hidden aria-hidden="true" ref={marker}/>;
 }
 
@@ -77,6 +77,6 @@ export default definePlugin({
     description: '在本地混淆图片后放入 Discord 草稿，或还原已有的 MoeGuard PNG。',
     authors: [{ name: 'MoeGuard', id: 0n }],
     settings,
-    renderMessageAccessory: props => !props.isMessageSnapshot && props.message?.attachments?.length ? <Received message={props.message}/> : null,
+    renderMessageAccessory: props => !props.isMessageSnapshot && (props.message?.attachments?.length || props.message?.embeds?.length) ? <Received message={props.message}/> : null,
     chatBarButton: { render: Tools, icon: Icon }
 });

@@ -851,6 +851,21 @@
     ok('预览图能落成 PNG blob', !!(blob && blob.size > 1000), blob ? (Math.round(blob.size / 1024) + 'KB') : 'null');
   })();
 
+  /* ---------- 15. Discord 嵌入图代理 URL (images-ext/external) ---------- */
+  {
+    const emb = 'https://images-ext-1.discordapp.net/external/tok/https/cdn.discordapp.com/attachments/1/2/x.png?ex=a&width=110&format=webp&hm=b';
+    const raw = 'https://cdn.discordapp.com/attachments/1/2/x.png?ex=a&hm=b';
+    ok('嵌入图代理 URL 识别为附件', window.__MoeUI.isAttachment(emb) === true, 'isAttachment=' + window.__MoeUI.isAttachment(emb));
+    ok('嵌入图代理 URL 还原成 cdn 原始地址', window.__MoeUI.toOriginalUrl(emb) === raw, window.__MoeUI.toOriginalUrl(emb));
+    const embEnc = 'https://images-ext-2.discordapp.net/external/tok/https%3A%2F%2Fcdn.discordapp.com%2Fattachments%2F1%2F2%2Fx.png%3Fex%3Da%26hm%3Db';
+    ok('百分号编码的嵌入图 URL 也能还原', window.__MoeUI.isAttachment(embEnc) && window.__MoeUI.toOriginalUrl(embEnc) === raw, window.__MoeUI.toOriginalUrl(embEnc));
+    const embQ = 'https://images-ext-1.discordapp.net/external/tok/%3Fex%3Da%26hm%3Db%26width%3D110/https/cdn.discordapp.com/attachments/1/2/x.png';
+    ok('带编码查询段的嵌入图 URL 也能还原', window.__MoeUI.isAttachment(embQ) && window.__MoeUI.toOriginalUrl(embQ) === raw, window.__MoeUI.toOriginalUrl(embQ));
+    const embExt = 'https://images-ext-1.discordapp.net/external/tok/%3Fwidth%3D898%26height%3D1280/https/sparktocomfy.com/v1/images/abc.png';
+    ok('外站嵌入图代理 URL 识别为附件', window.__MoeUI.isAttachment(embExt) === true, 'isAttachment=' + window.__MoeUI.isAttachment(embExt));
+    ok('外站嵌入图改走 images-ext 代理原图（去掉缩放参数）', window.__MoeUI.toOriginalUrl(embExt) === 'https://images-ext-1.discordapp.net/external/tok/%3Fwidth%3D898%26height%3D1280/https/sparktocomfy.com/v1/images/abc.png', window.__MoeUI.toOriginalUrl(embExt));
+  }
+
   await report();
 })();
 </script>

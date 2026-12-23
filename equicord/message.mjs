@@ -1,11 +1,11 @@
-import { attachmentSource, bindAttachment, downloadExact } from './attachment.mjs';
+import { attachmentSource, messageAttachments, bindAttachment, downloadExact } from './attachment.mjs';
 
 // One badge for one native message row; the rendered image and its link change in
 // the same DOM turn. The marker belongs to a mounted MessageAccessoriesAPI component.
 export function bindMessage(marker, message, salt) {
     const row = marker.closest('[id^="chat-messages-"],[data-list-item-id^="chat-messages___"]');
     if (!row) return () => {};
-    const entries = message.attachments.filter(a => attachmentSource(a, String(message.channel_id)));
+    const entries = messageAttachments(message);
     if (!entries.length) return () => {};
     const label = document.createElement('span');
     label.dataset.moeDecoded = 'true'; label.style.cssText = 'position:absolute;z-index:1;display:flex;flex-direction:column;align-items:center;transform:translateX(-50%);font:600 11px/1.2 var(--font-primary,sans-serif);color:var(--text-positive,currentColor)';

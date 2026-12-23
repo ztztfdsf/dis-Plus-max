@@ -219,12 +219,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.action === 'fetchImg' && msg.url) {
-    const init = { credentials: 'include', cache: 'no-store' };
+    const init = { credentials: msg.omit ? 'omit' : 'include', cache: 'no-store' };
     if (msg.range) init.headers = { Range: 'bytes=' + msg.range };
     /* 【后台也要自带超时】event page 里悬挂的 fetch 会拖着消息通道一起死:
-     * 内容脚本永远等不到回包 → 图片永久 pending (v3.6.9 修的根因之一)。 */
+     * 内容脚本永远等不到回包 → 图片永久 pending (v3.6.9 修的根因之一)。
+     * 外站原图可能几 MB～几十 MB，给足 5 分钟。 */
     const ctl = new AbortController();
-    const to = setTimeout(() => ctl.abort(), 20000);
+    const to = setTimeout(() => ctl.abort(), msg.omit ? 300000 : 20000);
     init.signal = ctl.signal;
     fetch(msg.url, init)
       .then(async (r) => {

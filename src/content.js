@@ -163,7 +163,7 @@
         bg = true;
         function bgFailed(reason) { bgErr = 'bg:' + reason; startDirect(); failed(); }
         try {
-          chrome.runtime.sendMessage({ action: 'fetchImg', url, range }, (r) => {
+          chrome.runtime.sendMessage({ action: 'fetchImg', url, range, omit: !!(opts && opts.omit) }, (r) => {
             const le = chrome.runtime.lastError;
             if (done) return;
             if (r && r.ok && r.base64) {
@@ -182,10 +182,58 @@
   }
   function tele(data) { if (EXT) { try { chrome.runtime.sendMessage({ action: 'moe-telemetry', data }); } catch (e) {} } }
 
-  /* ---------- URL 规整: media 代理 → cdn 原始 ---------- */
+  /* ---------- URL 规整: 嵌入图代理 / media 代理 → cdn 原始 ---------- */
+  /* Discord 把链接抓成嵌入图后，图片地址是
+   *   images-ext-N.discordapp.net/external/<签名>/https/cdn.discordapp.com/attachments/...
+   * 也有 Discord 把 ':' '/' '?' '&' 百分号编码的写法。先还原出目标附件地址。 */
+  function canonicalEmbedded(u) {
+    let s = String(u || '').trim();
+    for (let depth = 0; depth < 4; depth++) {
+      let url;
+      try { url = new URL(s, location.href); } catch (e) { break; }
+      if (!/^images-ext-\d+\.discordapp\.net$/i.test(url.hostname)) break;
+      const m = url.pathname.match(/^\/external\/[^/]+\/(.+)$/i);
+      if (!m) break;
+      let rest = m[1], decoded;
+      try { decoded = decodeURIComponent(rest); } catch (e) { decoded = rest; }
+      /* Discord 有时把代理的查询串编码成 /external/<签名>/%3Fsize%3D44/https/... 的一段 */
+      const sm = decoded.match(/^(?:\?([^/]*))?\/?(https?)(?::\/+|\/+)(.*)$/i);
+      if (!sm || !sm[3]) break;
+      const tail = sm[3];
+      const qi = tail.indexOf('?');
+      const pathPart = qi < 0 ? tail : tail.slice(0, qi);
+      const qparts = [sm[1] || '', qi < 0 ? '' : tail.slice(qi + 1), url.search ? url.search.slice(1) : ''];
+      const seen = new Set(), qs = [];
+      for (const part of qparts) for (const item of (part || '').split('&')) { if (item && !seen.has(item)) { seen.add(item); qs.push(item); } }
+      const next = sm[2].toLowerCase() + '://' + pathPart + (qs.length ? '?' + qs.join('&') : '');
+      if (!next || next === s) break;
+      s = next;
+    }
+    return s;
+  }
+  function isExternalProxy(u) {
+    try {
+      const raw = new URL(u, location.href);
+      return /^images-ext-\d+\.discordapp\.net$/i.test(raw.hostname) && isExternalTarget(u);
+    } catch (e) { return false; }
+  }
+  /* 外站嵌入图必须走 Discord 自己的 images-ext 代理取：去掉 width/height 等缩放参数，
+   * 代理会返回目标外站的【原始 PNG】（实测 24,424,980 字节 / 3608×5144）。
+   * 直连 sparktocomfy.com 在 Firefox 会被页面 CSP 与扩展 host 权限双拦 (NetworkError)。 */
+  function embeddedProxyOriginal(u) {
+    try {
+      const raw = new URL(u, location.href);
+      if (!/^images-ext-\d+\.discordapp\.net$/i.test(raw.hostname)) return '';
+      if (!isExternalTarget(u)) return '';
+      raw.search = '';
+      return raw.href;
+    } catch (e) { return ''; }
+  }
   function toOriginalUrl(u) {
     try {
-      const url = new URL(u, location.href);
+      const p = embeddedProxyOriginal(u);
+      if (p) return p;
+      const url = new URL(canonicalEmbedded(u), location.href);
       if (/^media(-b\d)?\.discordapp\.net$/.test(url.hostname) && url.pathname.startsWith('/attachments/')) {
         url.hostname = 'cdn.discordapp.com';
       }
@@ -197,9 +245,17 @@
   }
   function isAttachment(u) {
     try {
-      const url = new URL(u, location.href);
-      return /(^|\.)discordapp\.(com|net)$/.test(url.hostname) && /^\/attachments\//.test(url.pathname);
+      const raw = new URL(u, location.href);
+      const url = new URL(canonicalEmbedded(u), location.href);
+      if (/(^|\.)discordapp\.(com|net)$/.test(url.hostname)) return /^\/attachments\//.test(url.pathname);
+      /* 外站链接被 Discord 抓成嵌入图后走 images-ext-N.discordapp.net/external/<签名>/<目标地址>；
+         目标地址不在 Discord 域名下（如 sparktocomfy.com），以前只认 /attachments/ 会整类跳过。 */
+      return /^images-ext-\d+\.discordapp\.net$/i.test(raw.hostname);
     } catch (e) { return false; }
+  }
+  function isExternalTarget(u) {
+    try { return !/(^|\.)discordapp\.(com|net)$/i.test(new URL(canonicalEmbedded(u), location.href).hostname); }
+    catch (e) { return false; }
   }
 
   /* ---------- 从 img 反查附件原始地址 (2026+ Discord 新 DOM) ----------
@@ -216,7 +272,7 @@
       let el = img;
       for (let i = 0; i < 5 && el; i++, el = el.parentElement) {
         if (!el.querySelectorAll) continue;
-        const as = el.querySelectorAll('a[href*="discordapp.com/attachments/"], a[data-safe-src*="discordapp.com/attachments/"]');
+        const as = el.querySelectorAll('a[href*="discordapp.com/attachments/"], a[href*="images-ext"], a[href*="discordapp.com%2Fattachments"], a[data-safe-src*="discordapp.com/attachments/"], a[data-safe-src*="images-ext"]');
         if (!as.length) continue;
         if (as.length !== 1 || el.querySelectorAll('img').length > 2) return '';
         const a = as[0];
@@ -267,7 +323,13 @@
     const pkey = attachKey(url);
     if (prefilterCache.has(pkey)) return prefilterCache.get(pkey);
     const p = (async () => {
-      const fr = await fetchImg(url, '0-127');
+      /* 外站嵌入图 (sparktocomfy 等) 的服务器不认带 Range 的 CORS 预检，
+       * Range 请求会直接 405 失败；只能整份 GET（有 Access-Control-Allow-Origin: *）。 */
+      const ext = isExternalTarget(url);
+      /* images-ext 代理（host 在权限内、CSP 放行）支持 Range，可以只要 128 字节；
+       * 只有直连外站目标（没有代理时）才必须整份 GET。 */
+      const noRange = ext && !isExternalProxy(url);
+      const fr = await fetchImg(url, noRange ? null : '0-127', noRange ? { omit: true } : undefined);
       if (!fr.ok || !fr.bytes.length) {      // 抓不到字节 ≠ 不是喵图
         prefilterErr = (fr && fr.error) || 'no-bytes';
         stamp('pre', prefilterErr);
@@ -276,7 +338,8 @@
       const b = fr.bytes;
       /* 【省一趟网络】CDN 忽略 Range 时会把整个文件回给我们 (GCS 有时不走 206),
        * 这些字节就是完整原图 —— 留着给解码直接用, 不再重复下载一整张。 */
-      if (b.length > 128 && b.length < 12 * 1024 * 1024 && fullBytes.size < 32) fullBytes.set(attachKey(url), { bytes: b, mime: fr.mime });
+      const maxStore = ext ? 48 * 1024 * 1024 : 12 * 1024 * 1024;
+      if (b.length > 128 && b.length <= maxStore && fullBytes.size < (ext ? 8 : 32)) fullBytes.set(attachKey(url), { bytes: b, mime: fr.mime });
       if (!Core.isPng(b)) return 'no';
       const mk = Core.pngReadMarker(b, cfg.salt);
       /* 顺手留下 marker: 缩略图预览解码要用它里面的 w/h (种子和 tile 网格全靠这两个数) */
@@ -321,7 +384,10 @@
    *  为何不用完整 URL: Discord 的签名参数 ex/is/hm 会定期刷新,
    *  列表缩图与大图拿到的签名可能不同 → 完整 URL 做键会认不出是同一张。 */
   function attachKey(u) {
-    try { return new URL(u, location.href).pathname; } catch (e) { return String(u || ''); }
+    try {
+      const url = new URL(canonicalEmbedded(u), location.href);
+      return /(^|\.)discordapp\.(com|net)$/i.test(url.hostname) ? url.pathname : url.hostname + url.pathname;
+    } catch (e) { return String(u || ''); }
   }
   function decodeUrl(origUrl, skipPrefilter, force) {
     /* 【键 = 附件身份, 不是签名 URL】ex/is/hm 会刷新, 拿完整 URL 当键等于每次都当新图:
@@ -682,6 +748,13 @@
   function fastUrlFor(orig, w, h, tile, ext) {
     try {
       const u = new URL(orig, location.href);
+      /* 外站 images-ext 代理原图：让它转成【原尺寸】webp（约 1.8MB，对比原 PNG 24MB），
+       * 尺寸仍与编码图完全一致 → decodePreview 走 S=1 双射快路径，肉眼无损。 */
+      if (isExternalProxy(orig)) {
+        u.search = '';
+        u.searchParams.set('format', ext || 'webp');
+        return u.href;
+      }
       if (!/^cdn\.discordapp\.com$/i.test(u.hostname)) return '';
       const T = tile || Core.v3TileSize(w, h);
       const F = Core.V3_FRAME || 12;
@@ -702,6 +775,14 @@
    *  直接看 RIFF 第 12~15 字节的块类型: VP8L 才是真无损, VP8 立刻弃用改走 PNG。 */
   function webpLosslessUrl(orig) {
     try {
+      /* 外站 images-ext 代理支持 quality=lossless webp（VP8L，实测 13.7MB vs PNG 24.4MB） */
+      if (isExternalProxy(orig)) {
+        const eu = new URL(orig, location.href);
+        eu.search = '';
+        eu.searchParams.set('format', 'webp');
+        eu.searchParams.set('quality', 'lossless');
+        return eu.href;
+      }
       const u = new URL(orig, location.href);
       if (!/^cdn\.discordapp\.com$/i.test(u.hostname)) return '';
       u.hostname = 'media.discordapp.net';
@@ -732,7 +813,7 @@
         stamp('exact', '无损不可用:' + ((fr && (fr.error || '不是VP8L')) || '?'));
       }
     }
-    return fetchImg(orig, null, { ctl }).catch((e) => ({ ok: false, error: String(e) }));
+    return fetchImg(orig, null, { ctl, omit: isExternalTarget(orig) }).catch((e) => ({ ok: false, error: String(e) }));
   }
 
   /** 【还原图上屏】本地已有字节 → 原尺寸 avif（视觉无损）。
@@ -777,6 +858,17 @@
     /* ② 原尺寸 avif (~450KB) —— 视觉无损。失败就留着本地那份凑合; 绝不回退拉原图 */
     const got = await fetchPreviewSource(orig, mk);
     if (got && got.low) { const pv2 = await applyPreviewLow(img, raw, orig, mk, got.low, got.from, 'cloud'); if (pv2) ok = true; }
+    /* 外站嵌入图没有 Discord 媒体代理的 avif/webp 档，只能直接取目标原图做精确解码。 */
+    if (!ok && isExternalTarget(orig)) {
+      try {
+        const r1 = await decodeUrl(orig, true);
+        if (r1 && r1.status === 'decoded' && r1.blob) {
+          applyDecoded(img, raw, r1);
+          stamp('preview', '外链原图 → 精确 ' + r1.width + 'x' + r1.height);
+          return true;
+        }
+      } catch (e) { stamp('preview', 'ext-exact:' + ((e && e.message) || '?')); }
+    }
     return ok;
   }
 
@@ -864,7 +956,8 @@
 
   /** 网络链: 原尺寸 avif (451KB) → webp 有损 (337KB); 不再回退 CDN 原图。 */
   async function fetchPreviewOne(orig, mk) {
-    for (const ext of ['avif', 'webp']) {
+    const exts = isExternalProxy(orig) ? ['webp'] : ['avif', 'webp'];
+    for (const ext of exts) {
       if (ext === 'avif' && avifBroken) continue;      // 本页已知解不了就省掉这 451KB
       const u = fastUrlFor(orig, mk.w, mk.h, mk.T || undefined, ext);
       if (!u) continue;
@@ -1479,11 +1572,7 @@
     info.textContent = `已无损解码 ${r.width} × ${r.height} · ${(r.blob.size / 1024).toFixed(0)} KB` + (r.hasMeta ? ' · 含工作流元数据' : '');
     wrap.append(im, info);
     const dl = makeBtn('下载原图', true);
-    const dataUrl = await blobToDataUrl(r.blob);
-    dl.onclick = () => {
-      if (EXT) { try { chrome.runtime.sendMessage({ action: 'download', url: dataUrl, filename: 'moeguard-decoded.png' }); return; } catch (e) {} }
-      const a = document.createElement('a'); a.href = dataUrl; a.download = 'moeguard-decoded.png'; a.click();
-    };
+    dl.onclick = () => { saveBlobDownload(r.blob, 'moeguard-decoded.png'); };
     const c = makeBtn('关闭'); c.onclick = closeModal;
     openModal('解码结果', wrap, [dl, c]);
     try { if (modal) modal.__moeUrls = [imUrl]; } catch (e) {}
@@ -1923,6 +2012,24 @@
     } catch (e) { stamp('err', 'tag:' + e.message); }
   }
 
+  /** 保存 Blob: 直接用 blob URL + <a download> 触发浏览器下载。
+   *  不再转 dataURL 发给后台 downloads.download —— Firefox 后台读不了页面/内容脚本的
+   *  blob，且 dataURL 过大时 downloads.download 静默失败，界面却显示“已下载”。 */
+  function saveBlobDownload(blob, name) {
+    try {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name || 'moeguard-image.png';
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      (document.body || document.documentElement).appendChild(a);
+      a.click();
+      setTimeout(() => { try { a.remove(); } catch (e) {} try { URL.revokeObjectURL(url); } catch (e) {} }, 60000);
+      return true;
+    } catch (e) { toast('下载失败: ' + ((e && e.message) || e), 2500); return false; }
+  }
+
   /** 多选下载弹窗: 一条消息里的每张图各一个勾选框 */
   async function downloadModal(anchor) {
     /* 取【这条消息】的全部附件图 (已解码 + 未混淆的普通图)。
@@ -1973,22 +2080,27 @@
       for (const b of picked) {
         go.textContent = '下载中 ' + (n + 1) + '/' + total;
         try {
-          const srcUrl = b.isMoe ? b.img.dataset.moeOrig : (b.img.currentSrc || b.img.src);
+          let srcUrl = b.isMoe ? b.img.dataset.moeOrig : (b.img.currentSrc || b.img.src);
+          /* 2026+ Discord 用 blob: 渲染普通图；内容脚本在 Firefox 里 fetch 不了页面 blob →
+           * 从同容器锚点反查真正的 CDN 原始地址。 */
+          if (!b.isMoe && (!srcUrl || /^(blob:|data:)/i.test(srcUrl))) {
+            const fromAnc = origUrlFor(b.img) || '';
+            if (fromAnc) srcUrl = fromAnc;
+          }
           const orig = toOriginalUrl(srcUrl);
-          let dataUrl = null;
+          let blob = null;
           if (b.isMoe) {
             const r = await decodeUrl(orig, true);
-            if (r.status === 'decoded' && r.blob) dataUrl = await blobToDataUrl(r.blob);
+            if (r.status === 'decoded') blob = r.blob;
           }
-          if (!dataUrl) {
+          if (!blob) {
             // 未混淆的图 (或解码失败): 直接拿 CDN 原尺寸字节
             const fr = await fetchImg(orig);
-            if (fr.ok) dataUrl = await blobToDataUrl(new Blob([fr.bytes], { type: fr.mime || 'image/png' }));
+            if (fr.ok && fr.bytes && fr.bytes.length) blob = new Blob([fr.bytes], { type: fr.mime || 'image/png' });
           }
-          if (!dataUrl) continue;
+          if (!blob) { toast('下载失败: 取不到原图字节', 2200); continue; }
           const name = fileNameOf(srcUrl, b.idx);
-          if (EXT) chrome.runtime.sendMessage({ action: 'download', url: dataUrl, filename: name });
-          else { const a = document.createElement('a'); a.href = dataUrl; a.download = name; a.click(); }
+          if (!saveBlobDownload(blob, name)) continue;
           n++;
           await new Promise((res) => setTimeout(res, 220));   // 连发太快浏览器会丢
         } catch (e) {}

@@ -1,7 +1,7 @@
+import { maxBytes, maxCarrierPixels } from './media.mjs';
 import core from './engine.mjs';
-import { decodeFile, previewBlob, previewPixels, maxBytes } from './media.mjs';
 
-// Discord 把链接抓成嵌入图后，图片地址是 images-ext-N.discordapp.net/external/<sig>/https/cdn.discordapp.com/attachments/...
+// Discord 把链接抓成嵌入图后，图片地址是 images-ext-N.discordapp.net/external/<sig>/https/<目标>。
 // 先还原成目标 URL（支持 ':' '/' '?' '&' 被百分号编码的写法）。
 export function canonicalEmbeddedUrl(input) {
     let s = String(input || '').trim();
@@ -10,7 +10,6 @@ export function canonicalEmbeddedUrl(input) {
         if (!/^images-ext-\d+\.discordapp\.net$/i.test(url.hostname)) break;
         const m = url.pathname.match(/^\/external\/[^/]+\/(.+)$/i); if (!m) break;
         let decoded; try { decoded = decodeURIComponent(m[1]); } catch { decoded = m[1]; }
-        /* Discord 有时把代理查询串编码成 /external/<签名>/%3Fsize%3D44/https/... 的一段 */
         const sm = decoded.match(/^(?:\?([^/]*))?\/?(https?)(?::\/+|\/+)(.*)$/i); if (!sm || !sm[3]) break;
         const tail = sm[3];
         const qi = tail.indexOf('?');
@@ -25,8 +24,7 @@ export function canonicalEmbeddedUrl(input) {
     return s;
 }
 
-/** 外站链接图的 images-ext 代理地址 → 去掉缩放参数的代理原图 URL（代理返回外站原始 PNG）。
- *  Discord 附件代理 (目标仍是 cdn/media.discordapp) 不走这条，仍还原成 CDN 原地址。 */
+/** 外站链接图的 images-ext 代理地址 → 去掉缩放参数的代理原图 URL。 */
 function proxyOriginalUrl(input) {
     try {
         const raw = new URL(String(input || '').trim());
@@ -38,12 +36,22 @@ function proxyOriginalUrl(input) {
     } catch { return null; }
 }
 
+export function sameTarget(candidate, targetUrl) {
+    try {
+        const raw = new URL(candidate);
+        if (raw.hostname === targetUrl.hostname && raw.pathname === targetUrl.pathname) return true;
+        const c1 = new URL(canonicalEmbeddedUrl(candidate));
+        const c2 = new URL(canonicalEmbeddedUrl(targetUrl.href));
+        return c1.hostname === c2.hostname && c1.pathname === c2.pathname;
+    } catch { return false; }
+}
+
 // Only consider the original of an attachment the host gave this specific message.
 export function attachmentSource(a, channel) {
     if (!a || a.spoiler || a.flags || /^SPOILER_/i.test(a.filename || '')) return null;
     const extProxy = proxyOriginalUrl(a.url);
     if (extProxy) return extProxy;
-    if (!/^\d+$/.test(a.id) || !/^\d+$/.test(channel) || !/\.png$/i.test(a.filename || '') || !(a.size > 0 && a.size <= maxBytes)) return null;
+    if (!/^\d+$/.test(a.id) || !/^\d+$/.test(channel) || !/\.png$/i.test(a.filename || '') || !(a.size > 0)) return null;
     try {
         const u = new URL(canonicalEmbeddedUrl(a.url));
         if (u.origin !== 'https://cdn.discordapp.com' || u.username || u.password || !u.pathname.startsWith(`/attachments/${channel}/${a.id}/`) || u.pathname.split('/').length !== 5) return null;
@@ -51,7 +59,7 @@ export function attachmentSource(a, channel) {
     } catch { return null; }
 }
 
-/** 嵌入图 (message.embeds[].image/thumbnail) 若指向本会话的 MoeGuard 附件，合成一条附件记录。 */
+/** 嵌入图 (message.embeds[].image/thumbnail) 若指向本会话的 MoeGuard 附件或外站链接图，合成附件记录。 */
 function embedAttachment(embed, channel, seen) {
     if (!embed || !/^\d+$/.test(channel)) return null;
     for (const media of [embed.image, embed.thumbnail, embed.video]) {
@@ -62,11 +70,11 @@ function embedAttachment(embed, channel, seen) {
             const target = new URL(canonicalEmbeddedUrl(raw));
             const base = decodeURIComponent(target.pathname.split('/').filter(Boolean).pop() || '');
             if (!base) continue;
-            const filename = (/\.png$/i.test(base) ? base : base + '.png');
+            const filename = /\.png$/i.test(base) ? base : base + '.png';
             const id = 'ext:' + target.hostname + target.pathname;
             if (seen.has(id)) continue;
             seen.add(id);
-            return { id, filename, size: 1, url: extProxy.href, ext: true };
+            return { id, filename, size: 1, width: media.width, height: media.height, url: extProxy.href, ext: true };
         }
         let u; try { u = new URL(canonicalEmbeddedUrl(raw)); } catch { continue; }
         if (u.origin !== 'https://cdn.discordapp.com' || u.username || u.password) continue;
@@ -76,7 +84,7 @@ function embedAttachment(embed, channel, seen) {
         if (!/^\d+$/.test(id) || !/\.png$/i.test(filename) || /^SPOILER_/i.test(filename)) continue;
         if (seen.has(id) || seen.has(u.pathname)) continue;
         seen.add(id); seen.add(u.pathname);
-        return { id, filename, size: 1, url: u.href };
+        return { id, filename, size: 1, width: media.width, height: media.height, url: u.href };
     }
     return null;
 }
@@ -87,9 +95,10 @@ export function messageAttachments(message) {
     const out = [];
     const seen = new Set();
     for (const a of message?.attachments || []) {
-        if (!attachmentSource(a, channel)) continue;
+        const src = attachmentSource(a, channel);
+        if (!src) continue;
         if (seen.has(a.id)) continue;
-        let p = ''; try { p = new URL(attachmentSource(a, channel).href).pathname; } catch {}
+        const p = src.pathname;
         if (p && seen.has(p)) continue;
         seen.add(a.id); if (p) seen.add(p); out.push(a);
     }
@@ -100,240 +109,270 @@ export function messageAttachments(message) {
     return out;
 }
 
-function readError(status) {
-    const error = Error(`无法读取附件（HTTP ${status}）`);
-    error.retryable = status === 408 || status === 429 || status >= 500;
-    return error;
-}
-const policy = { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error' };
-let avifBroken = false;
 
-/** 只取前 128 字节读 moEg 标记 (w/h/saltOk/权威 tile T)。不拉原图。 */
-export async function peekMarker(url, salt, signal, get = fetch) {
-    const response = await get(url, { ...policy, signal, headers: { Range: 'bytes=0-127' } });
-    if (!response.ok || !response.body) throw readError(response.status);
+const ordinary = new Set();
+const marked = new Set();
+export const isOrdinary = url => ordinary.has(url.pathname);
+export const isMarked = url => marked.has(url.pathname);
+
+function remember(set, path) {
+    if (set.has(path)) return;
+    if (set.size >= 1024) set.delete(set.values().next().value);
+    set.add(path);
+}
+
+function classify(url, header) {
+    if (!core.isPng(header)) throw Error('未读到 PNG 原文件');
+    if (core.pngMarkerPayload(header)) {
+        remember(marked, url.pathname);
+        return true;
+    }
+    if (header.length < 128 && (header.length < 45 ||
+        new DataView(header.buffer, header.byteOffset, header.byteLength).getUint32(header.length - 8) !== 0x49454e44))
+        throw Error('PNG 文件头不完整');
+    remember(ordinary, url.pathname);
+    return false;
+}
+
+const policy = { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error' };
+
+// Manual mode checks only a hovered file's header. It never restores pixels on hover.
+export async function probeHeader(url, signal) {
+    const response = await fetch(url.href, { ...policy, signal, headers: { Range: 'bytes=0-127' } });
+    if (!response.ok || !response.body) throw Error('无法检查图片');
     const reader = response.body.getReader();
-    const buf = new Uint8Array(128); let pos = 0;
+    const head = new Uint8Array(128);
+    let size = 0;
     try {
-        while (pos < 128) {
+        while (size < head.length) {
             const { value, done } = await reader.read();
             if (done) break;
-            const n = Math.min(value.length, 128 - pos);
-            buf.set(value.subarray(0, n), pos); pos += n;
+            const part = value.subarray(0, head.length - size);
+            head.set(part, size);
+            size += part.length;
         }
-    } finally { try { await reader.cancel(); } catch (e) {} }
-    if (pos < 33 || !core.pngMarkerPayload(buf.subarray(0, pos))) return null;
-    return core.pngReadMarker(buf.subarray(0, pos), salt);
+        signal.throwIfAborted();
+        return classify(url, head.subarray(0, size));
+    } finally { void reader.cancel().catch(() => {}); }
 }
 
-/** 第二档「云端预览细解」: 向 Discord 媒体代理要【编码图原尺寸】avif (~451KB) → webp (~337KB)。
- *  S=1 时 decodePreview 走置换双射快路径, 视觉无损; 逐像素精确原图只在点下载时才拉。 */
-async function cloudPreview(orig, marker, salt, signal) {
-    /* 外站嵌入图：images-ext 代理支持 format=webp 原尺寸输出 (3608×5144 实测 1.8MB，
-     * 对比原始 PNG 24MB)，尺寸与编码图一致 → decodePreview 走 S=1 双射快路径，肉眼无损。 */
-    try {
-        const eu = new URL(orig);
-        if (/^images-ext-\d+\.discordapp\.net$/i.test(eu.hostname)) {
-            eu.search = '';
-            eu.searchParams.set('format', 'webp');
-            const res = await fetch(eu.href, { ...policy, signal });
-            if (!res.ok) return null;
-            const blob = await res.blob();
-            if (!blob.size || blob.size > maxBytes) return null;
-            return await previewBlob(blob, { w: marker.w, h: marker.h, salt, tile: marker.T || undefined });
-        }
-    } catch (e) { if (e?.name === 'AbortError') throw e; return null; }
-    const T = marker.T || core.v3TileSize(marker.w, marker.h);
-    const F = core.V3_FRAME || 12;
-    const encW = Math.ceil(marker.w / T) * T + 2 * F;
-    const encH = Math.ceil(marker.h / T) * T + 2 * F;
-    for (const ext of ['avif', 'webp']) {
-        if (ext === 'avif' && avifBroken) continue;
-        let u;
-        try {
-            u = new URL(orig);
-            if (!/^cdn\.discordapp\.com$/i.test(u.hostname)) return null;
-            u.hostname = 'media.discordapp.net';
-            u.searchParams.set('width', String(encW));
-            u.searchParams.set('height', String(encH));
-            u.searchParams.set('format', ext);
-            for (const q of ['quality', 'animated', 'size']) u.searchParams.delete(q);
-        } catch { return null; }
-        let res;
-        try { res = await fetch(u.href, { ...policy, signal }); }
-        catch (e) { if (e?.name === 'AbortError') throw e; continue; }
-        if (!res.ok) continue;
-        const blob = await res.blob();
-        if (!blob.size || blob.size > maxBytes) continue;
-        try {
-            const pv = await previewBlob(blob, { w: marker.w, h: marker.h, salt, tile: marker.T || undefined });
-            if (pv) return pv;
-        } catch (e) { if (e?.name === 'AbortError') throw e; }
-        if (ext === 'avif') avifBroken = true;
+export function manualOnly({size, width, height}) {
+    return size > maxBytes || width > 65535 || height > 65535 || width * height > maxCarrierPixels;
+}
+
+export function autoPriority(a, url) {
+    if (manualOnly(a)) return 0;
+    if (ordinary.has(url.pathname)) return 0;
+    if (isMarked(url)) return 3;
+    if (!a.width || !a.height) return 1;
+    const w = a.width - core.V3_FRAME * 2, h = a.height - core.V3_FRAME * 2;
+    if (w < 1 || h < 1 || ((w % 2 || h % 2) && Math.max(w, h) > 1)) return 0;
+    const tile = core.v3TileSize(w, h);
+    return (w % tile === 0 && h % tile === 0) ? 2 : 1;
+}
+
+const bodies = new Map();
+let downloading = 0;
+function takeBody(job) {
+    if (downloading < 2) { downloading++; return Promise.resolve(); }
+    const { signal } = job.controller;
+    return new Promise((resolve, reject) => {
+        const cancel = () => { bodies.delete(job); reject(signal.reason); };
+        signal.addEventListener('abort', cancel, { once: true });
+        bodies.set(job, () => {
+            signal.removeEventListener('abort', cancel);
+            resolve();
+        });
+    });
+}
+function releaseBody() {
+    if (!bodies.size) { downloading--; return; }
+    const next = [...bodies.keys()].find(job => job.urgent) || bodies.keys().next().value;
+    const run = bodies.get(next);
+    bodies.delete(next);
+    run();
+}
+
+async function decodeAttachment(job, url, salt, signal, onMarker, automatic) {
+    if (automatic && ordinary.has(url.pathname)) return null;
+    const response = await fetch(url.href, { ...policy, signal });
+    if (!response.ok || !response.body) throw Error(`读取失败 HTTP ${response.status}`);
+    const reader = response.body.getReader();
+    const chunks = [];
+    const head = new Uint8Array(128);
+    let size = 0, ended = false;
+    async function read() {
+        const { value, done } = await reader.read();
+        signal.throwIfAborted();
+        if (done) { ended = true; return; }
+        if (size < head.length) head.set(value.subarray(0, head.length - size), size);
+        size += value.length;
+        if (!job.manual && size > maxBytes) throw Error('大图，请点击手动解码');
+        chunks.push(value);
     }
-    return null;
-}
-
-/** 第一档「本地粗解」: 屏幕上已有的本地缩略图/缓存字节, 零下载。
- *  blob:/data: 同源图 → canvas 直读像素 (避开 fetch(blob:) 受页面 CSP connect-src 限制);
- *  http 缩略图 → fetch cache:'force-cache' 复用已下过的那份。 */
-async function localPreview(img, marker, salt, signal) {
-    const s = img.currentSrc || img.src;
-    const opts = { w: marker.w, h: marker.h, salt, tile: marker.T || undefined };
-    if (!s || !/^(https?:|blob:|data:)/i.test(s)) return null;
     try {
-        const w = img.naturalWidth || 0, h = img.naturalHeight || 0;
-        if (w > 0 && h > 0 && /^(blob:|data:)/i.test(s)) {
-            const c = document.createElement('canvas'); c.width = w; c.height = h;
-            const g = c.getContext('2d', { willReadFrequently: true });
-            g.drawImage(img, 0, 0, w, h);
-            return await previewPixels(g.getImageData(0, 0, w, h), opts);
-        }
-    } catch (e) { if (e?.name === 'AbortError') throw e; }
-    try {
-        const res = await fetch(s, { ...policy, cache: 'force-cache', signal });
-        if (!res.ok) return null;
-        const blob = await res.blob();
-        if (!blob.size || blob.size > maxBytes) return null;
-        return await previewBlob(blob, opts);
-    } catch (e) { if (e?.name === 'AbortError') throw e; return null; }
-}
-
-/** 点「下载」才拉逐像素精确原图 (整份 PNG → 无损还原)。 */
-export async function downloadExact(message, a, salt) {
-    const url = attachmentSource(a, String(message.channel_id));
-    if (!url) throw Error('这不是 MoeGuard 附件');
-    const res = await fetch(url.href, { ...policy });
-    if (!res.ok) throw readError(res.status);
-    const blob = await res.blob();
-    if (!blob.size || blob.size > maxBytes) throw Error('附件大小超出上限');
-    return decodeFile(blob, salt);
-}
-
-const queue = new Set(); let running = 0;
-function pump() {
-    while (running < 2 && queue.size) {
-        const middle = window.innerHeight / 2;
-        const distance = j => Math.abs(j.img.getBoundingClientRect().top - middle);
-        const next = [...queue].sort((a, b) => distance(a) - distance(b))[0];
-        queue.delete(next); ++running;
-        next.run().catch(e => { if (e?.name !== 'AbortError') console.warn('MoeGuard：附件还原失败，保留原图'); }).finally(() => { --running; pump(); });
+        while (!ended && size < head.length) await read();
+        const header = head.subarray(0, Math.min(size, head.length));
+        if (!classify(url, header)) return null;
+        const marker = core.pngReadMarker(header, salt);
+        if (marker?.saltOk === false) throw Error('盐值不匹配');
+        const dimensions = new DataView(header.buffer, header.byteOffset, header.byteLength);
+        if (!job.manual && manualOnly({width: dimensions.getUint32(16), height: dimensions.getUint32(20), size: Number(response.headers.get('Content-Length'))}))
+            throw Error('大图，请点击手动解码');
+        onMarker();
+        await takeBody(job);
+        try {
+            signal.throwIfAborted();
+            while (!ended) await read();
+            /* 延迟加载 Worker 模块: 它带宿主打包器的 text import，Node 单测不需要加载 */
+            const { decodeReceived } = await import('./receive-worker.mjs');
+            return await decodeReceived(new Blob(chunks, { type: 'image/png' }), salt, signal, job.manual);
+        } finally { releaseBody(); }
+    } finally {
+        if (!ended) void reader.cancel().catch(() => {});
     }
 }
-function scrollRoot(el) {
-    for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) if (/auto|scroll/.test(getComputedStyle(p).overflowY) && p.clientHeight) return p;
-    return null;
+
+// Discord can replace the thumbnail, the entire row, or the URL's signed query.
+// Share the work by immutable attachment path and salt, not by DOM node.
+const jobs = new Map();
+const idle = new Set();
+let idleBytes = 0;
+const jobKey = (url, salt) => JSON.stringify([url.pathname, salt]);
+
+function wake(job) {
+    clearTimeout(job.expiry);
+    if (idle.delete(job)) idleBytes -= job.bytes;
 }
-function sameTarget(candidate, targetUrl) {
+
+function evict(job) {
+    wake(job);
+    if (jobs.get(job.key) === job) jobs.delete(job.key);
+    job.controller.abort();
+    if (job.src) URL.revokeObjectURL(job.src);
+}
+
+function rest(job) {
+    if (job.listeners.size || jobs.get(job.key) !== job) return;
+    wake(job);
+    if (!job.src) {
+        // Allow a brief gap while React remounts the replacement row.
+        job.expiry = setTimeout(() => evict(job), 1500);
+        return;
+    }
+    idle.add(job);
+    idleBytes += job.bytes;
+    job.expiry = setTimeout(() => evict(job), 60 * 60_000);
+    while (idle.size > 128 || idleBytes > 256 * 1024 * 1024) evict(idle.values().next().value);
+}
+
+async function resolveJob(job, url, salt, automatic) {
+    const { signal } = job.controller;
+    if (!job.manual) job.timeout = setTimeout(() => job.controller.abort(), 60_000);
+    let src;
     try {
-        const raw = new URL(candidate);
-        if (raw.hostname === targetUrl.hostname && raw.pathname === targetUrl.pathname) return true;
-        const c1 = new URL(canonicalEmbeddedUrl(candidate));
-        const c2 = new URL(canonicalEmbeddedUrl(targetUrl.href));
-        return c1.hostname === c2.hostname && c1.pathname === c2.pathname;
-    } catch { return false; }
+        const blob = await decodeAttachment(job, url, salt, signal, () => {
+            job.confirmed = true;
+            for (const listener of job.listeners) listener();
+        }, automatic);
+        signal.throwIfAborted();
+        if (!blob) return null;
+        src = URL.createObjectURL(blob);
+        const ready = new Image();
+        ready.src = src;
+        await ready.decode();
+        signal.throwIfAborted();
+        job.width = ready.naturalWidth;
+        job.height = ready.naturalHeight;
+        job.src = src;
+        job.bytes = blob.size;
+        rest(job);
+        return src;
+    } finally {
+        clearTimeout(job.timeout);
+        if (!job.src) {
+            if (src) URL.revokeObjectURL(src);
+            evict(job);
+        }
+    }
 }
-function tileFor(row, u) {
-    const matches = [];
-    for (const link of row.querySelectorAll('a[href]')) {
-        if (!sameTarget(link.href, u)) continue;
+
+export function hasDecode(url, salt) {
+    return jobs.has(jobKey(url, salt));
+}
+
+export function acquireDecode(url, salt, onMarker, automatic) {
+    const key = jobKey(url, salt);
+    let job = jobs.get(key);
+    if (!job) {
+        job = { key, listeners: new Set(), controller: new AbortController(), urgent: !automatic, manual: !automatic };
+        jobs.set(key, job);
+        job.promise = resolveJob(job, url, salt, automatic);
+    }
+    function requestManual() {
+        job.manual = job.urgent = true;
+        clearTimeout(job.timeout);
+    }
+    if (!automatic) requestManual();
+    wake(job);
+    job.listeners.add(onMarker);
+    return {
+        ready: job.src,
+        confirmed: job.confirmed,
+        promise: job.promise,
+        promote() { job.urgent = true; },
+        requestManual,
+        // The viewer can outlive its chat row, including during channel switches.
+        pinViewer() {
+            const pin = () => {};
+            job.listeners.add(pin);
+            return {
+                item: { url: job.src, width: job.width, height: job.height },
+                release() { if (job.listeners.delete(pin)) rest(job); }
+            };
+        },
+        release() { if (job.listeners.delete(onMarker)) rest(job); }
+    };
+}
+
+export function clearDecodes() {
+    for (const job of jobs.values()) evict(job);
+    import('./receive-worker.mjs').then(m => m.stopWorker()).catch(() => {});
+    ordinary.clear();
+    marked.clear();
+}
+
+export function tileFor(row, url) {
+    const matches = new Set();
+    const matchesURL = value => sameTarget(value, url);
+    for (const img of row.querySelectorAll('img')) {
+        if (matchesURL(img.src) || matchesURL(img.currentSrc)) matches.add(img);
+    }
+    if (!matches.size) for (const link of row.querySelectorAll('a[href]')) {
+        if (!matchesURL(link.href)) continue;
         for (let el = link; el && el !== row; el = el.parentElement) {
             if (el.querySelectorAll('a[href]').length > 1) break;
             const imgs = el.querySelectorAll('img');
-            if (imgs.length) { if (imgs.length === 1 && !imgs[0].closest('[class*="spoiler" i],[class*="obscur" i],[data-spoiler],[aria-hidden="true"]')) matches.push(imgs[0]); break; }
+            if (imgs.length === 1) matches.add(imgs[0]);
+            if (imgs.length) break;
         }
     }
-    if (matches.length === 1) return matches[0];
-    // 链接嵌入图不一定包在 <a> 里：直接按 <img> 的当前地址/代理地址认。
-    const direct = [];
-    for (const im of row.querySelectorAll('img')) {
-        if (im.closest('[class*="spoiler" i],[class*="obscur" i],[data-spoiler],[aria-hidden="true"]')) continue;
-        if (sameTarget(im.currentSrc || im.src || '', u)) direct.push(im);
-    }
-    return direct.length === 1 ? direct[0] : null;
+    const visible = [...matches].filter(img => !img.closest('[class*="spoiler" i],[class*="obscur" i],[data-spoiler],[aria-hidden="true"]'));
+    return visible.length === 1 ? visible[0] : null;
 }
 
 // Paint on the existing replaced element: its source, intrinsic size, focus target, rounded
 // clipping, and layout remain under Discord's control. Only our CSS properties are restored.
-function paint(img, src) {
-    const css = { 'background-image': `url("${src}")`, 'background-size': 'contain', 'background-position': 'center', 'background-repeat': 'no-repeat', 'object-position': '-100000px -100000px' };
+export function paint(img, src, fade = false) {
+    const css = { 'background-image': `url("${src}")`, 'background-size': 'contain', 'background-position': 'left center', 'background-repeat': 'no-repeat', 'object-position': '-100000px -100000px' };
     const restore = [];
     for (const [k, v] of Object.entries(css)) {
         const old = img.style.getPropertyValue(k), priority = img.style.getPropertyPriority(k);
         img.style.setProperty(k, v, 'important'); const owned = img.style.getPropertyValue(k);
         restore.push(() => { if (img.style.getPropertyValue(k) === owned && img.style.getPropertyPriority(k) === 'important') { if (old) img.style.setProperty(k, old, priority); else img.style.removeProperty(k); } });
     }
-    return () => restore.forEach(fn => fn());
-}
-
-// Called by an Equicord message accessory; no global chat observer and no requests for
-// other channels, hidden/spoiler attachments or ordinary thumbnails outside the window.
-export function bindAttachment(mark, message, a, salt, onPaint) {
-    const url = attachmentSource(a, String(message.channel_id)); if (!url) return () => {};
-    const row = mark.closest('[id^="chat-messages-"],[data-list-item-id^="chat-messages___"]');
-    const sameRow = () => row && [row.id, row.getAttribute('data-list-item-id') || ''].some(x => x.endsWith('-' + message.id) || x === 'chat-messages___' + message.id);
-    if (!sameRow()) return () => {};
-    const root = scrollRoot(row); let state, io, stopped = false;
-    function clear() {
-        if (!state) return;
-        const s = state; state = null; queue.delete(s); s.abort.abort(); io?.unobserve(s.img);
-        if (s.undo) { s.undo(); onPaint(null); } if (s.object) URL.revokeObjectURL(s.object);
-    }
-    function sync() {
-        const img = sameRow() && tileFor(row, url);
-        if (stopped) return;
-        if (img && state?.img === img && state.native === img.src) return;
-        clear(); if (!img) return;
-        const s = { img, native: img.src, abort: new AbortController(), started: false, inside: false, entry: 0, tries: 0, object: null, undo: null };
-        const live = () => state === s && img.isConnected && mark.isConnected && sameRow() && tileFor(row, url) === img && img.src === s.native;
-        s.run = async () => {
-            if (!live() || s.started || !s.inside) return;
-            s.started = true; ++s.tries; const entry = s.entry;
-            function present(object, kind) {
-                if (s.object) { try { URL.revokeObjectURL(s.object); } catch (e) {} }
-                if (s.undo) { s.undo(); s.undo = null; }
-                s.object = object; s.undo = paint(img, object); onPaint(object, kind);
-            }
-            try {
-                // ⓪ 预筛: 只看 128 字节标记, 不拉原图
-                const marker = await peekMarker(url.href, salt, s.abort.signal);
-                if (!live() || !marker || !marker.saltOk || !(marker.w > 0) || !(marker.h > 0)) return;
-                // ① 本地粗解 (屏幕上已有字节, 零下载) 立刻上屏 → 角标「解码中」
-                let localPv = null;
-                try { localPv = await localPreview(s.img, marker, salt, s.abort.signal); }
-                catch (e) { if (e?.name === 'AbortError') throw e; }
-                if (localPv && live() && !s.abort.signal.aborted) {
-                    present(URL.createObjectURL(localPv.blob), localPv.scale <= 1.15 ? 'fine' : 'preview');
-                }
-                if (localPv && localPv.scale <= 1.15) return;
-                // ② 云端预览细解 (原尺寸 avif → webp, 视觉无损) → 角标「已解码」; 失败保留本地糙解
-                const cloudPv = await cloudPreview(url.href, marker, salt, s.abort.signal);
-                if (!live() || s.abort.signal.aborted) return;
-                if (cloudPv) present(URL.createObjectURL(cloudPv.blob), 'fine');
-                else if (!localPv) onPaint(null, 'failed');
-            } catch (e) {
-                if (live() && !s.abort.signal.aborted && s.tries < 3 && (e?.retryable || e instanceof TypeError)) {
-                    s.started = false;
-                    if (s.inside) { queue.add(s); }   // 还可见就排队再试 (退避交给 pump 轮次)
-                    else if (s.entry !== entry) queue.add(s);
-                } else if (live() && !s.object) onPaint(null, 'failed');
-                throw e;
-            }
-        };
-        state = s; io.observe(img);
-    }
-    function measure() {
-        io?.disconnect(); io = new IntersectionObserver(entries => {
-            for (const it of entries) if (state?.img === it.target && state.inside !== it.isIntersecting) {
-                state.inside = it.isIntersecting;
-                if (state.inside) { ++state.entry; if (!state.started) queue.add(state); }
-                else queue.delete(state);
-            }
-            pump();
-        }, { root, rootMargin: `${2 * (root?.clientHeight || innerHeight)}px 0px` });
-        if (state) io.observe(state.img);
-    }
-    measure(); const resize = new ResizeObserver(measure); resize.observe(root || document.documentElement);
-    const mutations = new MutationObserver(sync); mutations.observe(row, { childList: true, subtree: true, attributes: true, attributeFilter: ['src','href','id','class','aria-hidden','data-spoiler','data-list-item-id'] }); sync();
-    return () => { stopped = true; mutations.disconnect(); resize.disconnect(); io.disconnect(); clear(); };
+    const animation = fade && !matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? img.animate([{ opacity: 0.25 }, { opacity: 1 }], { duration: 160, easing: 'ease-out' })
+        : null;
+    return () => { animation?.cancel(); restore.forEach(fn => fn()); };
 }

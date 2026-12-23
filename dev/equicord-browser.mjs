@@ -29,7 +29,16 @@ let receive;const result=new Promise(r=>{receive=r;});
 const server=http.createServer(async(req,res)=>{
     if(req.url==='/'&&req.method==='GET'){res.setHeader('Content-Type','text/html; charset=utf-8');return res.end(html);}
     if(req.url==='/chat-check.mjs'&&req.method==='GET'){res.setHeader('Content-Type','text/javascript');return res.end(fs.readFileSync(new URL('./equicord-chat-check.mjs',import.meta.url)));}
-    if(['/engine.mjs','/file-media.js','/media.mjs','/attachment.mjs','/message.mjs'].includes(req.url)&&req.method==='GET'){res.setHeader('Content-Type','text/javascript');return res.end(fs.readFileSync(path.join(media,req.url.slice(1))));}
+    if(req.url==='/receive-worker.mjs' && req.method==='GET'){
+        // Emulate the host bundler's text imports without adding an esbuild dependency.
+        const read=name=>fs.readFileSync(path.join(media,name),'utf8');
+        const source=read('receive-worker.mjs').replace(
+            /^import (\w+) from '\.\/(engine\.mjs|file-media\.js)' with \{ type: 'text' \};/gm,
+            (_,id,name)=>'const '+id+' = '+JSON.stringify(read(name))+';');
+        res.setHeader('Content-Type','text/javascript');
+        return res.end(source);
+    }
+    if(['/engine.mjs','/file-media.js','/media.mjs','/attachment.mjs','/message.mjs','/viewer.mjs'].includes(req.url)&&req.method==='GET'){res.setHeader('Content-Type','text/javascript');return res.end(fs.readFileSync(path.join(media,req.url.slice(1))));}
     if(req.url==='/paint'&&req.method==='POST'){
         try{let s='';for await(const chunk of req){s+=chunk;if(s.length>256)throw Error('clip too large');}const {x,y,width,height}=JSON.parse(s);
             if(![x,y,width,height].every(Number.isInteger)||x<0||y<0||width<1||height<1||width>256||height>256)throw Error('bad clip');
@@ -48,4 +57,4 @@ function cdp(method,params={},sessionId){return new Promise((resolve,reject)=>{c
 capture=async clip=>{const {targetInfos}=await cdp('Target.getTargets');const target=targetInfos.find(t=>t.type==='page'&&t.url==='http://127.0.0.1:'+server.address().port+'/');if(!target)throw Error('no fixture page');
     const {sessionId}=await cdp('Target.attachToTarget',{targetId:target.targetId,flatten:true});try{const {data}=await cdp('Page.captureScreenshot',{format:'png',clip,fromSurface:true},sessionId);return Buffer.from(data,'base64');}finally{await cdp('Target.detachFromTarget',{sessionId});}};
 const exited=new Promise(r=>{child.once('exit',(code)=>r({error:'Chrome exited '+code}));child.once('error',(e)=>r({error:e.message}));});
-let timer;try{const report=await Promise.race([result,exited,new Promise(r=>{timer=setTimeout(()=>r({error:'test timed out'}),30000);})]);fs.writeFileSync(path.join(dir,'report.json'),JSON.stringify(report,null,2));console.log(path.join(dir,'report.json'),report);if(report.error||report.pass?.length!==22)process.exitCode=1;}finally{clearTimeout(timer);child.stdio[3].end(JSON.stringify({id:1,method:'Browser.close'})+'\0');server.close();server.closeAllConnections();}
+let timer;try{const report=await Promise.race([result,exited,new Promise(r=>{timer=setTimeout(()=>r({error:'test timed out'}),30000);})]);fs.writeFileSync(path.join(dir,'report.json'),JSON.stringify(report,null,2));console.log(path.join(dir,'report.json'),report);if(report.error||report.pass?.length!==27)process.exitCode=1;}finally{clearTimeout(timer);child.stdio[3].end(JSON.stringify({id:1,method:'Browser.close'})+'\0');server.close();server.closeAllConnections();}

@@ -1,4 +1,5 @@
 // Browser fixture for the shipped Equicord attachment module. No real CDN/socket/account.
+import { mascotPaths } from '/mascot.mjs';
 import { bindMessage, clearDecodes } from '/message.mjs';
 import { attachmentSource, probeHeader, manualOnly } from '/attachment.mjs';
 export async function checkChat(file, carrier, ok) {
@@ -32,6 +33,10 @@ export async function checkChat(file, carrier, ok) {
     const next=document.createElement('div');next.textContent='next';scroll.append(next);document.body.append(scroll);await img.decode();
     let off=()=>{};try{
         const button = () => row.querySelector('[data-moe-decode]');
+        const showsMascot = () => {
+            const paths = button()?.querySelectorAll('svg[data-moe-mascot] path');
+            return paths?.length === mascotPaths.length && mascotPaths.every((d,i) => paths[i].getAttribute('d') === d);
+        };
         const hover = () => {
             const box = img.getBoundingClientRect();
             row.dispatchEvent(new PointerEvent('pointermove', {clientX:box.x+4, clientY:box.y+4}));
@@ -43,6 +48,7 @@ export async function checkChat(file, carrier, ok) {
         ok(!log.length && button().parentElement.style.opacity==='0','chat:manual-idle');
         hover();
         ok(!log.length && button().parentElement.style.opacity==='1','chat:instant-hover');
+        ok(showsMascot() && button().getAttribute('aria-pressed')==='false','chat:idle-mascot');
         await wait(()=>log.includes('503'));
         leave();
         await pause(60);
@@ -63,6 +69,7 @@ export async function checkChat(file, carrier, ok) {
         const label=button().parentElement;
         ok(img.src===local && img.style.backgroundImage.includes('blob:') && img.style.objectPosition.includes('-100000px'),'chat:original-node');
         ok(getComputedStyle(img).backgroundPositionX==='0%','chat:left-aligned');
+        ok(showsMascot() && button().getAttribute('aria-pressed')==='true' && !label.querySelector('a [data-moe-mascot]'),'chat:decoded-mascot-and-save');
         const after=img.getBoundingClientRect();ok(['top','left','width','height'].every(k=>before[k]===after[k]) && y===next.getBoundingClientRect().top,'chat:zero-layout-delta');
         const shot=await oldFetch('/paint',{method:'POST',body:JSON.stringify({x:Math.floor(after.x),y:Math.floor(after.y),width:Math.round(after.width),height:Math.round(after.height)})});
         if(!shot.ok)throw Error('screen capture failed');const painted=await createImageBitmap(await shot.blob());try{

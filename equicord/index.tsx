@@ -8,6 +8,7 @@ import type { Channel, CloudUpload } from '@vencord/discord-types';
 import { CloudUploadPlatform } from '@vencord/discord-types/enums';
 import { findByCodeLazy, findByPropsLazy } from '@webpack';
 import { ChannelStore, CloudUploader, DraftType, Menu, React, SelectedChannelStore, showToast, UploadAttachmentStore, UploadHandler, UploadManager } from '@webpack/common';
+import { mascotPaths } from './mascot.mjs';
 import { bindMessage, clearDecodes } from './message.mjs';
 import { encodeFile } from './media.mjs';
 import { decodeReceived } from './receive-worker.mjs';
@@ -42,17 +43,6 @@ function initDrafts() {
 }
 let drafts = initDrafts();
 
-function Icon({ width = 24, height = 24, className, active = false, busy = false, failed = false }: IconProps & { active?: boolean; busy?: boolean; failed?: boolean; }) {
-    const color = failed ? '#f57775' : busy ? '#efbe59' : active ? 'var(--text-positive,#47c98d)' : 'currentColor';
-    return <svg viewBox="0 0 24 24" width={width} height={height} className={className} fill="none" stroke={color} strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.9" aria-hidden="true">
-        {busy ? <path d="M21 12a9 9 0 1 1-9-9"><animateTransform attributeName="transform" type="rotate" from="0 12 12" to="360 12 12" dur=".85s" repeatCount="indefinite"/></path>
-            : failed ? <path d="M12 7v6m0 4v.1M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0"/>
-            : <><rect x="4.5" y="10" width="15" height="11" rx="2.5" fill={active ? color : 'none'}/>
-                <path d={active ? 'M7 10V7a5 5 0 0 1 10 0v3' : 'M7 10V7a5 5 0 0 1 10 0'}/>
-                <path d="M12 14v3" stroke={active ? 'var(--background-base-lowest,#202225)' : color}/></>}
-    </svg>;
-}
-
 function hint(u: CloudUpload) {
     const c = drafts.choice(u);
     if (c.phase === 'failed') return c.error + '，点击取消本次切换';
@@ -66,19 +56,18 @@ const DraftButton = ErrorBoundary.wrap(({ upload }: {upload: CloudUpload}) => {
     if (!uploads(id).includes(upload)) return null;
     const c = drafts.choice(upload);
     return <ActionBarIcon tooltip={'MoeGuard · ' + hint(upload)} onClick={() => drafts.toggle(id, upload)}>
-        <Icon width={20} height={20} active={c.encoded} busy={c.phase === 'busy'} failed={c.phase === 'failed'}/>
+        <Mascot feedback width={20} height={20} active={c.encoded} busy={c.phase === 'busy'} failed={c.phase === 'failed'}/>
     </ActionBarIcon>;
 }, { noop: true });
 
-function Mascot({ width = 24, height = 24, className, active = false, busy = false, failed = false }: IconProps & { active?: boolean; busy?: boolean; failed?: boolean; }) {
+function Mascot({ width = 24, height = 24, className, feedback = false, active = false, busy = false, failed = false }: IconProps & { feedback?: boolean; active?: boolean; busy?: boolean; failed?: boolean; }) {
     const color = failed ? '#f57775' : busy ? '#efbe59' : active ? 'var(--text-positive,#47c98d)' : 'currentColor';
-    return <svg className={className} width={width} height={height} style={{color}} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-        <path d="M10.8 3.7C9.4 2.2 7.7 1 6.8 1.7c-1 .8-1.1 3.3-.3 4.6.6.9 2.3.3 4.3-.6zm2.4 0C14.6 2.2 16.3 1 17.2 1.7c1 .8 1.1 3.3.3 4.6-.6.9-2.3.3-4.3-.6z"/>
-        <rect x="10.7" y="3.4" width="2.6" height="2.6" rx="1"/>
-        <path fillRule="evenodd" d="M12 7c1.7 0 3.3.4 4.5 1 1-1.2 2.8-2.9 3.7-2.1 1.1.9 1.2 3.6.7 5.1a4.6 4.6 0 0 1 .9 4.6c2.8 3.3.4 6.5-1.9 5.3-1.2 1.5-2.9 2-4.2 1.4a14 14 0 0 1-7.4 0c-1.3.6-3 .1-4.2-1.4-2.3 1.2-4.7-2-1.9-5.3a4.6 4.6 0 0 1 .9-4.6c-.5-1.5-.4-4.2.7-5.1.9-.8 2.7.9 3.7 2.1A10.6 10.6 0 0 1 12 7Zm-4 6c-.7 1-1.4 1.4-2.3 1.8C4.3 19 7.1 21.3 12 21.3s7.7-2.3 6.3-6.5c-.9-.4-1.6-.8-2.3-1.8-1.8 2.5-6.2 2.5-8 0ZM5.4 8.9l-.7 1.6-1.5.7 1.5.7.7 1.6.7-1.6 1.6-.7-1.6-.7Z"/>
-        <ellipse cx="8.9" cy="17.1" rx=".95" ry="1.3"/>
-        <ellipse cx="15.1" cy="17.1" rx=".95" ry="1.3"/>
-        <path d="M10.8 18.5q1.2 1.3 2.4 0" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round"/>
+    if (feedback && (busy || failed)) return <svg viewBox="0 0 24 24" width={width} height={height} className={className} fill="none" stroke={color} strokeLinecap="round" strokeWidth="1.9" aria-hidden="true">
+        {failed ? <path d="M12 7v6m0 4v.1M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0"/>
+            : <path d="M21 12a9 9 0 1 1-9-9"><animateTransform attributeName="transform" type="rotate" from="0 12 12" to="360 12 12" dur=".85s" repeatCount="indefinite"/></path>}
+    </svg>;
+    return <svg data-moe-mascot="" className={className} width={width} height={height} style={{color}} viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd" aria-hidden="true">
+        {mascotPaths.map((d, i) => <path key={i} d={d}/>)}
     </svg>;
 }
 

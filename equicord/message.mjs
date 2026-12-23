@@ -1,3 +1,4 @@
+import { mascotPaths } from './mascot.mjs';
 import { attachmentSource, messageAttachments, sameTarget, autoPriority, acquireDecode, hasDecode, isOrdinary, isMarked, manualOnly, probeHeader, tileFor, paint } from './attachment.mjs';
 import { clearDecodes as clearCache } from './attachment.mjs';
 import { openGallery, closeGallery } from './viewer.mjs';
@@ -39,9 +40,7 @@ function pump() {
 }
 
 const icons = {
-    idle: 'M7 10V7a5 5 0 0 1 10 0 M5 10h14v11H5z M12 14v3',
     busy: 'M21 12a9 9 0 1 1-9-9',
-    done: 'M4 12l5 5L20 6',
     error: 'M12 6v7 M12 17v.3 M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0',
     save: 'M12 3v12m-5-5 5 5 5-5 M4 16v5h16v-5'
 };
@@ -58,6 +57,16 @@ function icon(kind) {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     svg.setAttribute('viewBox', '0 0 24 24');
     svg.setAttribute('aria-hidden', 'true');
+    if (kind === 'idle' || kind === 'done') {
+        svg.setAttribute('data-moe-mascot', '');
+        svg.style.cssText = 'width:20px;height:20px;flex:none;fill:currentColor;fill-rule:evenodd;stroke:none';
+        for (const d of mascotPaths) {
+            const path = document.createElementNS(svg.namespaceURI, 'path');
+            path.setAttribute('d', d);
+            svg.append(path);
+        }
+        return svg;
+    }
     svg.style.cssText = 'width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linejoin:round;stroke-linecap:round';
     const path = document.createElementNS(svg.namespaceURI, 'path');
     path.setAttribute('d', icons[kind]);
@@ -73,6 +82,7 @@ function mount(row, img, entry, salt, live, auto) {
     panel.style.cssText = 'position:absolute;top:0;left:0;z-index:3;display:flex;gap:4px;align-items:flex-start;pointer-events:none;opacity:0;transition:opacity 100ms ease';
     const button = control('button');
     button.type = 'button';
+    button.style.padding = '3px 5px';
     button.dataset.moeDecode = a.id;
     button.setAttribute('aria-live', 'polite');
     const save = control('a');
@@ -141,6 +151,7 @@ function mount(row, img, entry, salt, live, auto) {
     function status(kind, label, tip) {
         spin?.cancel();
         button.dataset.state = kind;
+        button.setAttribute('aria-pressed', String(kind === 'done'));
         button.title = tip;
         button.setAttribute('aria-label', 'MoeGuard · ' + tip + ' · ' + a.filename);
         button.setAttribute('aria-busy', String(kind === 'busy'));

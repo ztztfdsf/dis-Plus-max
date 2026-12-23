@@ -1,14 +1,34 @@
-import { attachmentSource, autoPriority, acquireDecode, hasDecode, tileFor, paint } from './attachment.mjs';
+import { attachmentSource, autoPriority, acquireDecode, hasDecode, isOrdinary, isMarked, probeHeader, tileFor, paint } from './attachment.mjs';
 export { clearDecodes } from './attachment.mjs';
 
 const waiting = new Map();
-let running = 0;
+let checking = 0, active = 0;
+const layout = new Set();
+let frame = 0;
+function queuePlacement(measure) {
+    layout.add(measure);
+    if (!frame) frame = requestAnimationFrame(() => {
+        frame = 0;
+        const writes = Array.from(layout, read => read());
+        layout.clear();
+        for (const write of writes) write();
+    });
+}
 function pump() {
-    while (running < 3 && waiting.size) {
+    // Release the header slot as soon as a marker is found. Limit parked streams too.
+    while (checking < 4 && active < 8 && waiting.size) {
         const [run] = [...waiting].sort((a, b) => b[1] - a[1])[0];
         waiting.delete(run);
-        ++running;
-        run().finally(() => { --running; pump(); });
+        ++checking;
+        ++active;
+        let released = false;
+        const release = () => {
+            if (released) return;
+            released = true;
+            --checking;
+            queueMicrotask(pump);
+        };
+        run(true, release).finally(() => { --active; release(); pump(); });
     }
 }
 
@@ -42,6 +62,7 @@ function icon(kind) {
 function mount(row, img, entry, salt, live, auto) {
     const { a, url } = entry;
     const panel = document.createElement('span');
+    panel.dataset.moePanel = '';
     panel.style.cssText = 'position:absolute;z-index:3;display:flex;gap:4px;align-items:flex-start;pointer-events:none;opacity:0;transition:opacity 100ms ease';
     const button = control('button');
     button.type = 'button';
@@ -56,6 +77,38 @@ function mount(row, img, entry, salt, live, auto) {
     panel.append(button);
     row.append(panel);
     let lease, object, undo, timer, spin, watcher, hover = false, requested = false, confirmed = false;
+    let probeTimer, probe, visibleTimer, disposed = false;
+    function cancelProbe() {
+        clearTimeout(probeTimer);
+        probe?.abort();
+        probe = null;
+    }
+    function hideOrdinary() {
+        if (disposed || !isOrdinary(url)) return;
+        entry.view?.dispose();
+        entry.view = null;
+    }
+    function prioritise() {
+        if (disposed || object) return;
+        if (lease) { lease.promote(); return; }
+        if (isOrdinary(url)) return hideOrdinary();
+        if (priority && entry.manual !== false && button.dataset.state === 'idle') {
+            clearTimeout(visibleTimer);
+            waiting.set(run, 10);
+            queueMicrotask(pump);
+        } else if (!isMarked(url) && !hasDecode(url, salt) && button.dataset.state === 'idle') {
+            cancelProbe();
+            probeTimer = setTimeout(async () => {
+                if (!hover || disposed || lease || object || !live()) return;
+                const current = probe = new AbortController();
+                const timeout = setTimeout(() => current.abort(), 8000);
+                try {
+                    if (!await probeHeader(url, current.signal) && probe === current) hideOrdinary();
+                } catch { /* Keep the manual action available on network errors. */ }
+                finally { clearTimeout(timeout); if (probe === current) probe = null; }
+            }, 150);
+        }
+    }
     function visibility() {
         const state = button.dataset.state;
         const keyboard = !!panel.querySelector(':focus-visible');
@@ -66,9 +119,14 @@ function mount(row, img, entry, salt, live, auto) {
     function track(e) {
         const box = img.getBoundingClientRect();
         const inside = panel.contains(e.target) || (e.clientX >= box.left && e.clientX < box.right && e.clientY >= box.top && e.clientY < box.bottom);
-        if (inside !== hover) { hover = inside; visibility(); }
+        if (inside !== hover) {
+            hover = inside;
+            visibility();
+            if (hover) prioritise();
+            else cancelProbe();
+        }
     }
-    function leave() { hover = false; visibility(); }
+    function leave() { hover = false; cancelProbe(); visibility(); }
     row.addEventListener('pointermove', track, true);
     row.addEventListener('pointerleave', leave);
     panel.addEventListener('focusin', visibility);
@@ -90,13 +148,18 @@ function mount(row, img, entry, salt, live, auto) {
         if (kind === 'busy') spin = glyph.animate([{transform: 'rotate(0deg)'}, {transform: 'rotate(360deg)'}], { duration: 850, iterations: Infinity });
         visibility();
     }
-    function place() {
+    function measure() {
         const box = img.getBoundingClientRect(), parent = row.getBoundingClientRect();
-        panel.style.display = box.width && box.height ? 'flex' : 'none';
-        panel.style.left = (box.left - parent.left + row.scrollLeft - row.clientLeft + 6) + 'px';
-        panel.style.top = (box.top - parent.top + row.scrollTop - row.clientTop + 6) + 'px';
-        panel.style.maxWidth = Math.max(30, box.width - 12) + 'px';
+        const left = box.left - parent.left + row.scrollLeft - row.clientLeft + 6;
+        const top = box.top - parent.top + row.scrollTop - row.clientTop + 6;
+        return () => {
+            panel.style.display = box.width && box.height ? 'flex' : 'none';
+            panel.style.left = left + 'px';
+            panel.style.top = top + 'px';
+            panel.style.maxWidth = Math.max(30, box.width - 12) + 'px';
+        };
     }
+    function place() { if (!disposed) queuePlacement(measure); }
     function reset() {
         clearTimeout(timer);
         undo?.();
@@ -113,25 +176,31 @@ function mount(row, img, entry, salt, live, auto) {
     const resize = new ResizeObserver(place);
     resize.observe(img);
     resize.observe(row);
-    async function run(automatic = true) {
-        if (lease || object || !live()) return;
+    async function run(automatic = true, release = () => {}) {
+        if (disposed || lease || object || !live()) return;
+        if (isOrdinary(url)) return hideOrdinary();
+        cancelProbe();
+        clearTimeout(visibleTimer);
         watcher?.disconnect();
         waiting.delete(run);
         clearTimeout(timer);
         requested = !automatic;
         const current = lease = acquireDecode(url, salt, () => {
+            release();
             confirmed = true;
             status('busy', '解码中…', '正在还原 PNG');
         }, automatic);
+        if (hover || requested) current.promote();
         confirmed = !!current.confirmed;
-        if (!current.ready) status('busy', automatic && !confirmed ? '识别中…' : '解码中…', '正在读取图片');
+        if (confirmed || current.ready) release();
+        if (!current.ready && (confirmed || requested)) status('busy', '解码中…', '正在读取图片');
         try {
             const src = current.ready || await current.promise;
             if (lease !== current || !live()) return;
             if (!src) {
-                if (!requested) return reset();
+                if (!requested) return hideOrdinary();
                 status('error', '非混淆图', '没有 MoeGuard 标记');
-                timer = setTimeout(reset, 2200);
+                timer = setTimeout(hideOrdinary, 1400);
                 return;
             }
             object = src;
@@ -155,7 +224,13 @@ function mount(row, img, entry, salt, live, auto) {
         event.stopPropagation();
         event.preventDefault();
         if (object) { entry.manual = false; return reset(); }
-        if (lease) { requested = true; visibility(); return; }
+        if (lease) {
+            requested = true;
+            lease.promote();
+            if (button.dataset.state !== 'busy') status('busy', '解码中…', '正在读取图片');
+            visibility();
+            return;
+        }
         entry.manual = true;
         void run(false);
     };
@@ -163,9 +238,14 @@ function mount(row, img, entry, salt, live, auto) {
     const resume = entry.manual || (priority && hasDecode(url, salt));
     if (priority && !resume) {
         watcher = new IntersectionObserver(([item]) => {
+            if (disposed || lease || object || item.target !== img) return;
+            clearTimeout(visibleTimer);
             if (item.isIntersecting) {
-                waiting.set(run, priority);
-                queueMicrotask(pump);
+                visibleTimer = setTimeout(() => {
+                    if (disposed || lease || object || entry.manual === false) return;
+                    waiting.set(run, hover ? 10 : priority);
+                    queueMicrotask(pump);
+                }, hover ? 0 : 65);
             } else waiting.delete(run);
         });
         watcher.observe(img);
@@ -186,6 +266,10 @@ function mount(row, img, entry, salt, live, auto) {
             place();
         },
         dispose() {
+            disposed = true;
+            layout.delete(measure);
+            clearTimeout(visibleTimer);
+            cancelProbe();
             watcher?.disconnect();
             waiting.delete(run);
             row.removeEventListener('pointermove', track, true);
@@ -204,7 +288,7 @@ function mount(row, img, entry, salt, live, auto) {
 export function bindMessage(marker, message, salt, auto = false) {
     const row = marker.closest('[id^="chat-messages-"],[data-list-item-id^="chat-messages___"]');
     if (!row) return () => {};
-    const entries = message.attachments.map(a => ({ a, url: attachmentSource(a, String(message.channel_id)) })).filter(e => e.url);
+    const entries = message.attachments.map(a => ({ a, url: attachmentSource(a, String(message.channel_id)) })).filter(e => e.url && !isOrdinary(e.url));
     if (!entries.length) return () => {};
     const sameRow = () => marker.isConnected && row.contains(marker) && [row.id, row.dataset.listItemId || ''].some(x => x.endsWith('-' + message.id) || x === 'chat-messages___' + message.id);
     const oldPos = row.style.position;
@@ -212,6 +296,7 @@ export function bindMessage(marker, message, salt, auto = false) {
     if (positioned) row.style.position = 'relative';
     function sync() {
         for (const entry of entries) {
+            if (!entry.view && isOrdinary(entry.url)) continue;
             const img = sameRow() && tileFor(row, entry.url);
             if (img && entry.view?.panel.isConnected) {
                 entry.view.retarget(img);
@@ -226,7 +311,15 @@ export function bindMessage(marker, message, salt, auto = false) {
             }
         }
     }
-    const observer = new MutationObserver(sync);
+    const observer = new MutationObserver(changes => {
+        const external = changes.some(change => {
+            if (change.target.closest?.('[data-moe-panel]')) return false;
+            if (change.type === 'attributes') return true;
+            if (change.removedNodes.length) return true;
+            return [...change.addedNodes].some(node => !node.hasAttribute?.('data-moe-panel'));
+        });
+        if (external) sync();
+    });
     observer.observe(row, { childList: true, subtree: true, attributes: true, attributeFilter: ['src','srcset','href','id','class','aria-hidden','data-spoiler','data-list-item-id'] });
     sync();
     return () => {

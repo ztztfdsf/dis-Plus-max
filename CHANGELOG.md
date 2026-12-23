@@ -13,6 +13,9 @@ Firefox 用非持久 event page），油猴版则是同一份内核换成 `GM_*`
 
 ## v4.0.4 — 外站链接图预览缩到 1.8MB（原尺寸 webp），下载才拉无损
 
+- 首页新增在线网页解码链接（`https://zed660033.github.io/dis-Plus-max/`）。
+- 合入 PR #2 Equicord 图片工作流增强（外部作者 WalkingMeatAxolotl）：单张草稿混淆锁与发送前保护；收图默认手动/悬停解码，可选自动模式；解码移入 Web Worker 并复用结果，空闲 PNG 缓存 128 张 / 256 MiB / 60 分钟；已还原图片支持本地缩放、平移、同消息切图和下载；`message.embeds` 外站图也进入解码流程。
+
 - `images-ext` 代理支持 `format=webp` 原尺寸输出：3608×5144 实测 1.8MB（对比 PNG 24.4MB），尺寸与编码图一致 → `decodePreview` 走 S=1 双射快路径，肉眼无损。
 - 下载/手动精确解码时改用 `format=webp&quality=lossless`（实测 VP8L 13.7MB，对比 PNG 24.4MB，逐字节无损），代理忽略时回落 PNG。
 - 修普通图/喵图“显示已下载但找不到文件”：改为内容脚本直接 `<a download>` + blob URL 触发浏览器下载（不再转 dataURL 交给后台 `downloads.download`，Firefox 下会静默失败）；普通图若页面 src 是 `blob:` 会先从锚点反查 CDN 原始地址再取字节。

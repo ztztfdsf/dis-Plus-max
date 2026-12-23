@@ -1,69 +1,159 @@
-import { attachmentSource, bindAttachment, downloadExact } from './attachment.mjs';
+import { attachmentSource, decodeAttachment, tileFor, paint } from './attachment.mjs';
 
-// One badge for one native message row; the rendered image and its link change in
-// the same DOM turn. The marker belongs to a mounted MessageAccessoriesAPI component.
+const icons = {
+    idle: 'M7 10V7a5 5 0 0 1 10 0 M5 10h14v11H5z M12 14v3',
+    busy: 'M21 12a9 9 0 1 1-9-9',
+    done: 'M4 12l5 5L20 6',
+    error: 'M12 6v7 M12 17v.3 M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0',
+    save: 'M12 3v12m-5-5 5 5 5-5 M4 16v5h16v-5'
+};
+
+function control(tag) {
+    const el = document.createElement(tag);
+    el.style.cssText = 'display:inline-flex;align-items:center;gap:5px;min-width:28px;min-height:28px;box-sizing:border-box;padding:5px 6px;background:rgba(22,24,31,.9);border:1px solid #ffffff30;border-radius:8px;color:white;font:600 12px/16px var(--font-primary,sans-serif);cursor:pointer;box-shadow:0 1px 4px #0004;text-decoration:none;white-space:nowrap;overflow:hidden';
+    el.onmousedown = e => e.stopPropagation();
+    el.ondblclick = e => e.stopPropagation();
+    return el;
+}
+
+function icon(kind) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.style.cssText = 'width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linejoin:round;stroke-linecap:round';
+    const path = document.createElementNS(svg.namespaceURI, 'path');
+    path.setAttribute('d', icons[kind]);
+    svg.append(path);
+    return svg;
+}
+
+function mount(row, img, entry, salt, live) {
+    const { a, url } = entry;
+    const panel = document.createElement('span');
+    panel.style.cssText = 'position:absolute;z-index:3;display:flex;gap:4px;align-items:flex-start;pointer-events:auto';
+    const button = control('button');
+    button.type = 'button';
+    button.dataset.moeDecode = a.id;
+    button.setAttribute('aria-live', 'polite');
+    const save = control('a');
+    save.download = a.filename.replace(/\.png$/i, '') + '-decoded.png';
+    save.title = '保存已解码的 PNG';
+    save.setAttribute('aria-label', save.title);
+    save.append(icon('save'));
+    save.onclick = e => e.stopPropagation();
+    panel.append(button);
+    row.append(panel);
+    let controller, object, undo, timer, spin;
+    function status(kind, label, tip) {
+        spin?.cancel();
+        button.dataset.state = kind;
+        button.title = tip;
+        button.setAttribute('aria-label', 'MoeGuard · ' + tip + ' · ' + a.filename);
+        button.setAttribute('aria-busy', String(kind === 'busy'));
+        button.style.color = ({ done: '#85efb7', error: '#ffb6af', busy: '#c5cdff' })[kind] || 'white';
+        button.style.cursor = kind === 'busy' ? 'progress' : 'pointer';
+        const glyph = icon(kind);
+        const text = document.createElement('span');
+        text.style.cssText = 'overflow:hidden;text-overflow:ellipsis';
+        text.textContent = label;
+        button.replaceChildren(glyph);
+        if (label) button.append(text);
+        if (kind === 'busy') spin = glyph.animate([{transform: 'rotate(0deg)'}, {transform: 'rotate(360deg)'}], { duration: 850, iterations: Infinity });
+    }
+    function place() {
+        const box = img.getBoundingClientRect(), parent = row.getBoundingClientRect();
+        panel.style.display = box.width && box.height ? 'flex' : 'none';
+        panel.style.left = (box.left - parent.left + row.scrollLeft - row.clientLeft + 6) + 'px';
+        panel.style.top = (box.top - parent.top + row.scrollTop - row.clientTop + 6) + 'px';
+        panel.style.maxWidth = Math.max(30, box.width - 12) + 'px';
+    }
+    function reset() {
+        clearTimeout(timer);
+        undo?.();
+        undo = null;
+        save.remove();
+        if (object) URL.revokeObjectURL(object);
+        object = null;
+        status('idle', '', '点击解码此图');
+    }
+    reset();
+    place();
+    const resize = new ResizeObserver(place);
+    resize.observe(img);
+    resize.observe(row);
+    button.onclick = async event => {
+        event.stopPropagation();
+        event.preventDefault();
+        if (controller || !live()) return;
+        if (object) return reset();
+        clearTimeout(timer);
+        status('busy', '解码中…', '解码中…');
+        controller = new AbortController();
+        const signal = controller.signal;
+        const timeout = setTimeout(() => controller?.abort(), 60000);
+        try {
+            const blob = await decodeAttachment(url, salt, signal);
+            if (!live()) return;
+            signal.throwIfAborted();
+            object = URL.createObjectURL(blob);
+            undo = paint(img, object);
+            save.href = object;
+            panel.append(save);
+            status('done', '已解码', '点击切回混淆图');
+        } catch (err) {
+            if (!live()) return;
+            const reason = signal.aborted ? '读取超时' : err instanceof TypeError ? '网络错误' : err.message || '解码失败';
+            status('error', reason.includes('不是带 MoeGuard') ? '非混淆图' : reason, reason + '，点击重试');
+            timer = setTimeout(reset, 5500);
+        } finally {
+            clearTimeout(timeout);
+            controller = null;
+        }
+    };
+    return { img, panel, place, dispose() {
+        resize.disconnect();
+        controller?.abort();
+        clearTimeout(timer);
+        spin?.cancel();
+        undo?.();
+        if (object) URL.revokeObjectURL(object);
+        panel.remove();
+    } };
+}
+
 export function bindMessage(marker, message, salt) {
     const row = marker.closest('[id^="chat-messages-"],[data-list-item-id^="chat-messages___"]');
     if (!row) return () => {};
-    const entries = message.attachments.filter(a => attachmentSource(a, String(message.channel_id)));
+    const entries = message.attachments.map(a => ({ a, url: attachmentSource(a, String(message.channel_id)) })).filter(e => e.url);
     if (!entries.length) return () => {};
-    const label = document.createElement('span');
-    label.dataset.moeDecoded = 'true'; label.style.cssText = 'position:absolute;z-index:1;display:flex;flex-direction:column;align-items:center;transform:translateX(-50%);font:600 11px/1.2 var(--font-primary,sans-serif);color:var(--text-positive,currentColor)';
-    const oldPos = row.style.position; let positioned = false;
-    function place() {
-        if (!label.isConnected) return;
-        const avatar = row.querySelector('img[class*="avatar" i]:not([class*="reply" i]):not([class*="decoration" i])');
-        const r = row.getBoundingClientRect(), v = avatar?.getBoundingClientRect();
-        label.style.left = `${v?.width ? v.left + v.width / 2 - r.left : Math.min(36, r.width / 8)}px`;
-        label.style.top = `${v?.height ? v.bottom - r.top + 2 : 2}px`;
+    const sameRow = () => marker.isConnected && row.contains(marker) && [row.id, row.dataset.listItemId || ''].some(x => x.endsWith('-' + message.id) || x === 'chat-messages___' + message.id);
+    const oldPos = row.style.position;
+    const positioned = getComputedStyle(row).position === 'static';
+    if (positioned) row.style.position = 'relative';
+    function sync() {
+        for (const entry of entries) {
+            const img = sameRow() && tileFor(row, entry.url);
+            if (img && entry.view?.img === img && entry.view.panel.isConnected) {
+                entry.view.place();
+                continue;
+            }
+            entry.view?.dispose();
+            entry.view = null;
+            if (img) {
+                const view = mount(row, img, entry, salt, () => entry.view === view && sameRow() && tileFor(row, entry.url) === img);
+                entry.view = view;
+            }
+        }
     }
-    const previews = new Map();   // a.id → 本地粗解 objectURL (解码中)
-    const finals = new Map();     // a.id → 云端细解 objectURL (视觉无损, 已解码)
-    const failed = new Set();     // a.id → 两档都失败 (解码失败)
-    function render() {
-        if (!previews.size && !finals.size && !failed.size) { label.remove(); return; }
-        if (!label.isConnected) {
-            if (getComputedStyle(row).position === 'static') { row.style.position = 'relative'; positioned = true; }
-            row.append(label);
+    const observer = new MutationObserver(sync);
+    observer.observe(row, { childList: true, subtree: true, attributes: true, attributeFilter: ['src','srcset','href','id','class','aria-hidden','data-spoiler','data-list-item-id'] });
+    sync();
+    return () => {
+        observer.disconnect();
+        for (const entry of entries) {
+            entry.view?.dispose();
+            entry.view = null;
         }
-        label.replaceChildren(document.createTextNode(finals.size ? '已解码' : (failed.size && !previews.size ? '解码失败' : '解码中')));
-        for (const a of entries) if (finals.has(a.id)) {
-            const link = document.createElement('a');
-            link.href = '#';
-            link.download = a.filename.replace(/\.png$/i, '') + '-decoded.png';
-            link.textContent = finals.size === 1 ? '下载' : `下载 ${entries.indexOf(a) + 1}`;
-            link.setAttribute('aria-label', `下载已解码的 ${a.filename}`);
-            link.onclick = async e => {
-                e.preventDefault(); e.stopPropagation();
-                if (link.dataset.busy) return;
-                link.dataset.busy = '1';
-                try {
-                    // 逐像素精确原图只在点下载时才拉 (云端细解只是视觉无损预览)
-                    const plain = await downloadExact(message, a, salt);
-                    const url = URL.createObjectURL(plain);
-                    try {
-                        const tmp = document.createElement('a');
-                        tmp.href = url; tmp.download = a.filename.replace(/\.png$/i, '') + '-decoded.png';
-                        tmp.click();
-                    } finally { setTimeout(() => URL.revokeObjectURL(url), 10_000); }
-                } catch (err) { console.warn('MoeGuard：下载精确原图失败', err); }
-                finally { delete link.dataset.busy; }
-            };
-            label.append(link);
-        }
-        place();
-    }
-    const resize = new ResizeObserver(place); resize.observe(row);
-    const offs = entries.map(a => bindAttachment(marker, message, a, salt, (object, kind) => {
-        if (!object) {
-            if (kind === 'failed') failed.add(a.id); else failed.delete(a.id);
-            previews.delete(a.id); finals.delete(a.id);
-        } else if (kind === 'preview') {
-            previews.set(a.id, object); failed.delete(a.id);
-        } else {   // fine = 云端预览细解 / 本地即原尺寸 (视觉无损, 已解码)
-            finals.set(a.id, object); previews.delete(a.id); failed.delete(a.id);
-        }
-        render();
-    }));
-    return () => { for (const off of offs) off(); resize.disconnect(); label.remove(); if (positioned && row.style.position === 'relative') row.style.position = oldPos; };
+        if (positioned && row.style.position === 'relative') row.style.position = oldPos;
+    };
 }

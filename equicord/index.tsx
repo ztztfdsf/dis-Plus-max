@@ -74,7 +74,7 @@ function Received({ message }: { message: AttachedMessage }) {
 
 export default definePlugin({
     name: 'MoeGuard',
-    description: '在本地混淆图片后放入 Discord 草稿，或还原已有的 MoeGuard PNG。',
+    description: '点击聊天图片左上角的小锁手动解码。输入框图标左键混淆发图，右键还原本地 PNG。',
     authors: [{ name: 'MoeGuard', id: 0n }],
     settings,
     renderMessageAccessory: props => !props.isMessageSnapshot && props.message?.attachments?.length ? <Received message={props.message}/> : null,

@@ -69,7 +69,8 @@ function mount(row, img, entry, salt, live, auto) {
     const { a, url } = entry;
     const panel = document.createElement('span');
     panel.dataset.moePanel = '';
-    panel.style.cssText = 'position:absolute;z-index:3;display:flex;gap:4px;align-items:flex-start;pointer-events:none;opacity:0;transition:opacity 100ms ease';
+    // Avoid extending the scroll area at the inline insertion point before the first frame.
+    panel.style.cssText = 'position:absolute;top:0;left:0;z-index:3;display:flex;gap:4px;align-items:flex-start;pointer-events:none;opacity:0;transition:opacity 100ms ease';
     const button = control('button');
     button.type = 'button';
     button.dataset.moeDecode = a.id;

@@ -1,4 +1,15 @@
-import { attachmentSource, decodeAttachment, tileFor, paint } from './attachment.mjs';
+import { attachmentSource, autoPriority, decodeAttachment, tileFor, paint } from './attachment.mjs';
+
+const waiting = new Map();
+let running = 0;
+function pump() {
+    while (running < 3 && waiting.size) {
+        const [run] = [...waiting].sort((a, b) => b[1] - a[1])[0];
+        waiting.delete(run);
+        ++running;
+        run().finally(() => { --running; pump(); });
+    }
+}
 
 const icons = {
     idle: 'M7 10V7a5 5 0 0 1 10 0 M5 10h14v11H5z M12 14v3',
@@ -27,10 +38,10 @@ function icon(kind) {
     return svg;
 }
 
-function mount(row, img, entry, salt, live) {
+function mount(row, img, entry, salt, live, auto) {
     const { a, url } = entry;
     const panel = document.createElement('span');
-    panel.style.cssText = 'position:absolute;z-index:3;display:flex;gap:4px;align-items:flex-start;pointer-events:auto';
+    panel.style.cssText = 'position:absolute;z-index:3;display:flex;gap:4px;align-items:flex-start;pointer-events:none;opacity:0;transition:opacity 100ms ease';
     const button = control('button');
     button.type = 'button';
     button.dataset.moeDecode = a.id;
@@ -43,7 +54,24 @@ function mount(row, img, entry, salt, live) {
     save.onclick = e => e.stopPropagation();
     panel.append(button);
     row.append(panel);
-    let controller, object, undo, timer, spin;
+    let controller, object, undo, timer, spin, watcher, hover = false, requested = false, confirmed = false;
+    function visibility() {
+        const state = button.dataset.state;
+        const keyboard = !!panel.querySelector(':focus-visible');
+        const show = hover || keyboard || (state === 'busy' && (confirmed || requested)) || (state === 'error' && requested);
+        panel.style.opacity = show ? '1' : '0';
+        panel.style.pointerEvents = show ? 'auto' : 'none';
+    }
+    function track(e) {
+        const box = img.getBoundingClientRect();
+        const inside = panel.contains(e.target) || (e.clientX >= box.left && e.clientX < box.right && e.clientY >= box.top && e.clientY < box.bottom);
+        if (inside !== hover) { hover = inside; visibility(); }
+    }
+    function leave() { hover = false; visibility(); }
+    row.addEventListener('pointermove', track, true);
+    row.addEventListener('pointerleave', leave);
+    panel.addEventListener('focusin', visibility);
+    panel.addEventListener('focusout', () => queueMicrotask(visibility));
     function status(kind, label, tip) {
         spin?.cancel();
         button.dataset.state = kind;
@@ -59,6 +87,7 @@ function mount(row, img, entry, salt, live) {
         button.replaceChildren(glyph);
         if (label) button.append(text);
         if (kind === 'busy') spin = glyph.animate([{transform: 'rotate(0deg)'}, {transform: 'rotate(360deg)'}], { duration: 850, iterations: Infinity });
+        visibility();
     }
     function place() {
         const box = img.getBoundingClientRect(), parent = row.getBoundingClientRect();
@@ -74,6 +103,7 @@ function mount(row, img, entry, salt, live) {
         save.remove();
         if (object) URL.revokeObjectURL(object);
         object = null;
+        requested = confirmed = false;
         status('idle', '', '点击解码此图');
     }
     reset();
@@ -81,20 +111,30 @@ function mount(row, img, entry, salt, live) {
     const resize = new ResizeObserver(place);
     resize.observe(img);
     resize.observe(row);
-    button.onclick = async event => {
-        event.stopPropagation();
-        event.preventDefault();
-        if (controller || !live()) return;
-        if (object) return reset();
+    async function run(automatic = true) {
+        if (controller || object || !live()) return;
+        watcher?.disconnect();
+        waiting.delete(run);
         clearTimeout(timer);
-        status('busy', '解码中…', '解码中…');
+        requested = !automatic;
+        confirmed = false;
+        status('busy', automatic ? '识别中…' : '解码中…', '正在读取图片');
         controller = new AbortController();
         const signal = controller.signal;
         const timeout = setTimeout(() => controller?.abort(), 60000);
         try {
-            const blob = await decodeAttachment(url, salt, signal);
+            const blob = await decodeAttachment(url, salt, signal, () => {
+                confirmed = true;
+                status('busy', '解码中…', '正在还原 PNG');
+            }, automatic);
             if (!live()) return;
             signal.throwIfAborted();
+            if (!blob) {
+                if (!requested) return reset();
+                status('error', '非混淆图', '没有 MoeGuard 标记');
+                timer = setTimeout(reset, 2200);
+                return;
+            }
             object = URL.createObjectURL(blob);
             undo = paint(img, object);
             save.href = object;
@@ -103,14 +143,35 @@ function mount(row, img, entry, salt, live) {
         } catch (err) {
             if (!live()) return;
             const reason = signal.aborted ? '读取超时' : err instanceof TypeError ? '网络错误' : err.message || '解码失败';
-            status('error', reason.includes('不是带 MoeGuard') ? '非混淆图' : reason, reason + '，点击重试');
+            status('error', reason, reason + '，点击重试');
             timer = setTimeout(reset, 5500);
         } finally {
             clearTimeout(timeout);
             controller = null;
         }
+    }
+    button.onclick = event => {
+        event.stopPropagation();
+        event.preventDefault();
+        if (controller) { requested = true; visibility(); return; }
+        if (object) return reset();
+        void run(false);
     };
+    const priority = auto && autoPriority(a, url);
+    if (priority) {
+        watcher = new IntersectionObserver(([item]) => {
+            if (item.isIntersecting) {
+                waiting.set(run, priority);
+                queueMicrotask(pump);
+            } else waiting.delete(run);
+        });
+        watcher.observe(img);
+    }
     return { img, panel, place, dispose() {
+        watcher?.disconnect();
+        waiting.delete(run);
+        row.removeEventListener('pointermove', track, true);
+        row.removeEventListener('pointerleave', leave);
         resize.disconnect();
         controller?.abort();
         clearTimeout(timer);
@@ -121,7 +182,7 @@ function mount(row, img, entry, salt, live) {
     } };
 }
 
-export function bindMessage(marker, message, salt) {
+export function bindMessage(marker, message, salt, auto = false) {
     const row = marker.closest('[id^="chat-messages-"],[data-list-item-id^="chat-messages___"]');
     if (!row) return () => {};
     const entries = message.attachments.map(a => ({ a, url: attachmentSource(a, String(message.channel_id)) })).filter(e => e.url);
@@ -140,7 +201,7 @@ export function bindMessage(marker, message, salt) {
             entry.view?.dispose();
             entry.view = null;
             if (img) {
-                const view = mount(row, img, entry, salt, () => entry.view === view && sameRow() && tileFor(row, entry.url) === img);
+                const view = mount(row, img, entry, salt, () => entry.view === view && sameRow() && tileFor(row, entry.url) === img, auto);
                 entry.view = view;
             }
         }

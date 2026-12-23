@@ -1,4 +1,5 @@
 import { decodeFile, maxBytes } from './media.mjs';
+import core from './engine.mjs';
 
 // Only consider the original of an attachment the host gave this specific message.
 export function attachmentSource(a, channel) {
@@ -11,12 +12,53 @@ export function attachmentSource(a, channel) {
 }
 
 
-export async function decodeAttachment(url, salt, signal) {
+const ordinary = new Set();
+
+export function autoPriority(a, url) {
+    if (ordinary.has(url.pathname)) return 0;
+    if (!a.width || !a.height) return 1;
+    const w = a.width - core.V3_FRAME * 2, h = a.height - core.V3_FRAME * 2;
+    if (w < 1 || h < 1 || ((w % 2 || h % 2) && Math.max(w, h) > 1)) return 0;
+    const tile = core.v3TileSize(w, h);
+    return (w % tile === 0 && h % tile === 0) ? 2 : 1;
+}
+
+export async function decodeAttachment(url, salt, signal, onMarker, automatic = false) {
+    if (automatic && ordinary.has(url.pathname)) return null;
     const response = await fetch(url.href, { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal });
-    if (!response.ok) throw Error(`读取失败 HTTP ${response.status}`);
-    const blob = await response.blob();
+    if (!response.ok || !response.body) throw Error(`读取失败 HTTP ${response.status}`);
+    const reader = response.body.getReader();
+    const chunks = [];
+    const head = new Uint8Array(128);
+    let size = 0, ended = false;
+    async function read() {
+        const { value, done } = await reader.read();
+        signal.throwIfAborted();
+        if (done) { ended = true; return; }
+        if (size < head.length) head.set(value.subarray(0, head.length - size), size);
+        size += value.length;
+        if (size > maxBytes) throw Error('附件超过 32 MiB');
+        chunks.push(value);
+    }
+    try {
+        while (!ended && size < head.length) await read();
+        const header = head.subarray(0, Math.min(size, head.length));
+        if (!core.pngMarkerPayload(header)) {
+            if (size >= head.length && core.isPng(header)) {
+                if (ordinary.size >= 1024) ordinary.delete(ordinary.values().next().value);
+                ordinary.add(url.pathname);
+            }
+            return null;
+        }
+        const marker = core.pngReadMarker(header, salt);
+        if (marker?.saltOk === false) throw Error('盐值不匹配');
+        onMarker();
+        while (!ended) await read();
+    } finally {
+        if (!ended) void reader.cancel().catch(() => {});
+    }
     signal.throwIfAborted();
-    return decodeFile(blob, salt);
+    return decodeFile(new Blob(chunks, { type: 'image/png' }), salt);
 }
 
 export function tileFor(row, url) {

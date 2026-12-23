@@ -1,4 +1,5 @@
-import { attachmentSource, autoPriority, decodeAttachment, tileFor, paint } from './attachment.mjs';
+import { attachmentSource, autoPriority, acquireDecode, hasDecode, tileFor, paint } from './attachment.mjs';
+export { clearDecodes } from './attachment.mjs';
 
 const waiting = new Map();
 let running = 0;
@@ -54,7 +55,7 @@ function mount(row, img, entry, salt, live, auto) {
     save.onclick = e => e.stopPropagation();
     panel.append(button);
     row.append(panel);
-    let controller, object, undo, timer, spin, watcher, hover = false, requested = false, confirmed = false;
+    let lease, object, undo, timer, spin, watcher, hover = false, requested = false, confirmed = false;
     function visibility() {
         const state = button.dataset.state;
         const keyboard = !!panel.querySelector(':focus-visible');
@@ -101,7 +102,8 @@ function mount(row, img, entry, salt, live, auto) {
         undo?.();
         undo = null;
         save.remove();
-        if (object) URL.revokeObjectURL(object);
+        lease?.release();
+        lease = null;
         object = null;
         requested = confirmed = false;
         status('idle', '', '点击解码此图');
@@ -112,53 +114,54 @@ function mount(row, img, entry, salt, live, auto) {
     resize.observe(img);
     resize.observe(row);
     async function run(automatic = true) {
-        if (controller || object || !live()) return;
+        if (lease || object || !live()) return;
         watcher?.disconnect();
         waiting.delete(run);
         clearTimeout(timer);
         requested = !automatic;
-        confirmed = false;
-        status('busy', automatic ? '识别中…' : '解码中…', '正在读取图片');
-        controller = new AbortController();
-        const signal = controller.signal;
-        const timeout = setTimeout(() => controller?.abort(), 60000);
+        const current = lease = acquireDecode(url, salt, () => {
+            confirmed = true;
+            status('busy', '解码中…', '正在还原 PNG');
+        }, automatic);
+        confirmed = !!current.confirmed;
+        if (!current.ready) status('busy', automatic && !confirmed ? '识别中…' : '解码中…', '正在读取图片');
         try {
-            const blob = await decodeAttachment(url, salt, signal, () => {
-                confirmed = true;
-                status('busy', '解码中…', '正在还原 PNG');
-            }, automatic);
-            if (!live()) return;
-            signal.throwIfAborted();
-            if (!blob) {
+            const src = current.ready || await current.promise;
+            if (lease !== current || !live()) return;
+            if (!src) {
                 if (!requested) return reset();
                 status('error', '非混淆图', '没有 MoeGuard 标记');
                 timer = setTimeout(reset, 2200);
                 return;
             }
-            object = URL.createObjectURL(blob);
-            undo = paint(img, object);
+            object = src;
+            undo = paint(img, object, !current.ready);
             save.href = object;
             panel.append(save);
             status('done', '已解码', '点击切回混淆图');
         } catch (err) {
-            if (!live()) return;
-            const reason = signal.aborted ? '读取超时' : err instanceof TypeError ? '网络错误' : err.message || '解码失败';
+            if (lease !== current || !live()) return;
+            const reason = err.name === 'AbortError' ? '读取超时' : err instanceof TypeError ? '网络错误' : err.message || '解码失败';
             status('error', reason, reason + '，点击重试');
             timer = setTimeout(reset, 5500);
         } finally {
-            clearTimeout(timeout);
-            controller = null;
+            if (!object && lease === current) {
+                current.release();
+                lease = null;
+            }
         }
     }
     button.onclick = event => {
         event.stopPropagation();
         event.preventDefault();
-        if (controller) { requested = true; visibility(); return; }
-        if (object) return reset();
+        if (object) { entry.manual = false; return reset(); }
+        if (lease) { requested = true; visibility(); return; }
+        entry.manual = true;
         void run(false);
     };
-    const priority = auto && autoPriority(a, url);
-    if (priority) {
+    const priority = auto && entry.manual !== false && autoPriority(a, url);
+    const resume = entry.manual || (priority && hasDecode(url, salt));
+    if (priority && !resume) {
         watcher = new IntersectionObserver(([item]) => {
             if (item.isIntersecting) {
                 waiting.set(run, priority);
@@ -167,19 +170,35 @@ function mount(row, img, entry, salt, live, auto) {
         });
         watcher.observe(img);
     }
-    return { img, panel, place, dispose() {
-        watcher?.disconnect();
-        waiting.delete(run);
-        row.removeEventListener('pointermove', track, true);
-        row.removeEventListener('pointerleave', leave);
-        resize.disconnect();
-        controller?.abort();
-        clearTimeout(timer);
-        spin?.cancel();
-        undo?.();
-        if (object) URL.revokeObjectURL(object);
-        panel.remove();
-    } };
+    return {
+        get img() { return img; },
+        panel,
+        resume() { if (resume) void run(!entry.manual); },
+        retarget(next) {
+            if (next === img) return place();
+            resize.unobserve(img);
+            watcher?.unobserve(img);
+            undo?.();
+            img = next;
+            undo = object ? paint(img, object) : null;
+            resize.observe(img);
+            if (watcher && !lease && !object && entry.manual !== false) watcher.observe(img);
+            place();
+        },
+        dispose() {
+            watcher?.disconnect();
+            waiting.delete(run);
+            row.removeEventListener('pointermove', track, true);
+            row.removeEventListener('pointerleave', leave);
+            resize.disconnect();
+            clearTimeout(timer);
+            spin?.cancel();
+            undo?.();
+            lease?.release();
+            lease = null;
+            panel.remove();
+        }
+    };
 }
 
 export function bindMessage(marker, message, salt, auto = false) {
@@ -194,15 +213,16 @@ export function bindMessage(marker, message, salt, auto = false) {
     function sync() {
         for (const entry of entries) {
             const img = sameRow() && tileFor(row, entry.url);
-            if (img && entry.view?.img === img && entry.view.panel.isConnected) {
-                entry.view.place();
+            if (img && entry.view?.panel.isConnected) {
+                entry.view.retarget(img);
                 continue;
             }
             entry.view?.dispose();
             entry.view = null;
             if (img) {
-                const view = mount(row, img, entry, salt, () => entry.view === view && sameRow() && tileFor(row, entry.url) === img, auto);
+                const view = mount(row, img, entry, salt, () => entry.view === view && sameRow() && tileFor(row, entry.url) === view.img, auto);
                 entry.view = view;
+                view.resume();
             }
         }
     }

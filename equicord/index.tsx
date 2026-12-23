@@ -6,7 +6,7 @@ import type { CloudUpload } from '@vencord/discord-types';
 import { CloudUploadPlatform } from '@vencord/discord-types/enums';
 import { findByCodeLazy, findByPropsLazy } from '@webpack';
 import { ChannelStore, CloudUploader, DraftType, React, SelectedChannelStore, showToast, UploadAttachmentStore, UploadHandler, UploadManager } from '@webpack/common';
-import { bindMessage } from './message.mjs';
+import { bindMessage, clearDecodes } from './message.mjs';
 import { decodeFile, encodeFile } from './media.mjs';
 import { createDrafts, isImageDraft } from './drafts';
 
@@ -143,13 +143,16 @@ const Tools: ChatBarButtonFactory = ({ channel, isMainChat, disabled, type }) =>
         }}/></>;
 };
 
-type AttachedMessage = { id: string; channel_id: string; attachments: readonly unknown[] };
+type AttachedMessage = { id: string; channel_id: string; attachments: readonly {
+    id: string; url: string; filename: string; spoiler?: boolean; flags?: number; size: number; width?: number; height?: number;
+}[] };
 function Received({ message }: { message: AttachedMessage }) {
     const marker = React.useRef<HTMLSpanElement>(null);
     const { salt, autoEncode } = settings.use(['salt', 'autoEncode']);
+    const attachmentKey = JSON.stringify(message.attachments.map(a => [a.id, a.url, a.filename, a.spoiler, a.flags, a.size, a.width, a.height]));
     React.useLayoutEffect(() => {
         if (marker.current) return bindMessage(marker.current, message, salt, autoEncode);
-    }, [message.id, message.channel_id, message.attachments, salt, autoEncode]);
+    }, [message.id, message.channel_id, attachmentKey, salt, autoEncode]);
     return <span hidden aria-hidden="true" ref={marker}/>;
 }
 
@@ -169,7 +172,7 @@ export default definePlugin({
         return <DraftButton key="moeguard-draft" upload={upload}/>;
     },
     start() { drafts = initDrafts(); },
-    stop() { drafts.stop(); },
+    stop() { drafts.stop(); clearDecodes(); },
     flux: {
         UPLOAD_ATTACHMENT_ADD_FILES({ channelId, draftType }) {
             if (draftType === DraftType.ChannelMessage && channelId)

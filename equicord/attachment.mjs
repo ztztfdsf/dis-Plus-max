@@ -23,7 +23,7 @@ export function autoPriority(a, url) {
     return (w % tile === 0 && h % tile === 0) ? 2 : 1;
 }
 
-export async function decodeAttachment(url, salt, signal, onMarker, automatic = false) {
+async function decodeAttachment(url, salt, signal, onMarker, automatic) {
     if (automatic && ordinary.has(url.pathname)) return null;
     const response = await fetch(url.href, { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal });
     if (!response.ok || !response.body) throw Error(`读取失败 HTTP ${response.status}`);
@@ -61,6 +61,95 @@ export async function decodeAttachment(url, salt, signal, onMarker, automatic = 
     return decodeFile(new Blob(chunks, { type: 'image/png' }), salt);
 }
 
+// Discord can replace the thumbnail, the entire row, or the URL's signed query.
+// Share the work by immutable attachment path and salt, not by DOM node.
+const jobs = new Map();
+const idle = new Set();
+let idleBytes = 0;
+const jobKey = (url, salt) => JSON.stringify([url.pathname, salt]);
+
+function wake(job) {
+    clearTimeout(job.expiry);
+    if (idle.delete(job)) idleBytes -= job.bytes;
+}
+
+function evict(job) {
+    wake(job);
+    if (jobs.get(job.key) === job) jobs.delete(job.key);
+    job.controller.abort();
+    if (job.src) URL.revokeObjectURL(job.src);
+}
+
+function rest(job) {
+    if (job.listeners.size || jobs.get(job.key) !== job) return;
+    wake(job);
+    if (!job.src) {
+        // Allow a brief gap while React remounts the replacement row.
+        job.expiry = setTimeout(() => evict(job), 1500);
+        return;
+    }
+    idle.add(job);
+    idleBytes += job.bytes;
+    job.expiry = setTimeout(() => evict(job), 60 * 60_000);
+    while (idle.size > 128 || idleBytes > 256 * 1024 * 1024) evict(idle.values().next().value);
+}
+
+async function resolveJob(job, url, salt, automatic) {
+    const { signal } = job.controller;
+    const timeout = setTimeout(() => job.controller.abort(), 60_000);
+    let src;
+    try {
+        const blob = await decodeAttachment(url, salt, signal, () => {
+            job.confirmed = true;
+            for (const listener of job.listeners) listener();
+        }, automatic);
+        signal.throwIfAborted();
+        if (!blob) return null;
+        src = URL.createObjectURL(blob);
+        const ready = new Image();
+        ready.src = src;
+        await ready.decode();
+        signal.throwIfAborted();
+        job.src = src;
+        job.bytes = blob.size;
+        rest(job);
+        return src;
+    } finally {
+        clearTimeout(timeout);
+        if (!job.src) {
+            if (src) URL.revokeObjectURL(src);
+            evict(job);
+        }
+    }
+}
+
+export function hasDecode(url, salt) {
+    return jobs.has(jobKey(url, salt));
+}
+
+export function acquireDecode(url, salt, onMarker, automatic) {
+    const key = jobKey(url, salt);
+    let job = jobs.get(key);
+    if (!job) {
+        job = { key, listeners: new Set(), controller: new AbortController() };
+        jobs.set(key, job);
+        job.promise = resolveJob(job, url, salt, automatic);
+    }
+    wake(job);
+    job.listeners.add(onMarker);
+    return {
+        ready: job.src,
+        confirmed: job.confirmed,
+        promise: job.promise,
+        release() { if (job.listeners.delete(onMarker)) rest(job); }
+    };
+}
+
+export function clearDecodes() {
+    for (const job of jobs.values()) evict(job);
+    ordinary.clear();
+}
+
 export function tileFor(row, url) {
     const matches = new Set();
     const matchesURL = value => {
@@ -87,7 +176,7 @@ export function tileFor(row, url) {
 
 // Paint on the existing replaced element: its source, intrinsic size, focus target, rounded
 // clipping, and layout remain under Discord's control. Only our CSS properties are restored.
-export function paint(img, src) {
+export function paint(img, src, fade = false) {
     const css = { 'background-image': `url("${src}")`, 'background-size': 'contain', 'background-position': 'center', 'background-repeat': 'no-repeat', 'object-position': '-100000px -100000px' };
     const restore = [];
     for (const [k, v] of Object.entries(css)) {
@@ -95,5 +184,8 @@ export function paint(img, src) {
         img.style.setProperty(k, v, 'important'); const owned = img.style.getPropertyValue(k);
         restore.push(() => { if (img.style.getPropertyValue(k) === owned && img.style.getPropertyPriority(k) === 'important') { if (old) img.style.setProperty(k, old, priority); else img.style.removeProperty(k); } });
     }
-    return () => restore.forEach(fn => fn());
+    const animation = fade && !matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? img.animate([{ opacity: 0.25 }, { opacity: 1 }], { duration: 160, easing: 'ease-out' })
+        : null;
+    return () => { animation?.cancel(); restore.forEach(fn => fn()); };
 }

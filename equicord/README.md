@@ -1,11 +1,32 @@
-# MoeGuard · Equicord userplugin（开发候选）
+# MoeGuard · Equicord 用户插件
 
-在本仓库运行 `node build-equicord.js`，得到 `dist/moeguard-equicord-candidate.zip`。把 ZIP 解压到 Equicord **源码树**的 `src/userplugins/`，确认入口是 `src/userplugins/moeGuard/index.tsx`，再按该版本 Equicord 的自定义插件构建说明编译。也可以直接复制 `dist/equicord/moeGuard/`。它不是官方插件目录的一键安装项。
+在仓库根目录运行 `node build-equicord.js`。将 `dist/moeguard-equicord-<版本号>.zip` 解压到 Equicord 源码的 `src/userplugins/` 目录，确认入口为 `src/userplugins/moeGuard/index.tsx`，然后按所用版本的构建说明编译。也可以直接复制打包好的 `dist/equicord/moeGuard/` 目录。
 
-- 主聊天输入栏的 MoeGuard 按钮：左键选择本机静态 PNG/JPEG。先本地生成带 `moEg` 标记的 PNG，再把 **PNG 而非原图** 交给原生附件草稿。发送仍由用户操作；不会截获回车。普通附件不变。
-- 右键同一按钮：选本机 MoeGuard PNG，还原并保存 `*-decoded.png`；不会把还原图附到消息。插件设置可指定与其他端一致的盐值。这是可逆混淆，不是端到端加密。
-- 复用 `src/core.js` 的编码、解码、文本元数据和标记格式。非协议图、盐值不符或文件太大时提示错误。仅支持静态图片，不承诺动画保真。
-- 聊天内的普通 PNG 附件：通过 Equicord 的 `MessageAccessoriesAPI` 按消息 ID 和附件地址绑定原图。在可视范围上下各两屏内，先查 128B 协议标记（不拉原图），再用屏幕上已有的本地缩略图做粗解预览（角标「解码中」），随后向 Discord 媒体代理要编码图原尺寸 avif→webp 做视觉无损细解（角标「已解码」）；同时最多处理两张。逐像素精确原图只在点「下载」时才拉。剧透、遮挡图、外站链接不处理；行复用和关闭插件会还原宿主显示。
-- 验收边界：链接测试使用 Equicord `1.15.18.2` 的真实聊天按钮、设置、Webpack API 和 JSX 注入文件（上游 `8d63e9694b2ef5195806b3f8b2e03135a4b4ea2c`）。这是源码链接测试，不是完整客户端构建。离线 Chrome 场景检查实绘像素、角标出现时机、原位尺寸和行复用；真实登录客户端的原生草稿和消息行仍待验。本包对应发行版 `4.0.0`。
+## 发图
 
-接口：[Equicord 插件目录](https://docs.equicord.org/plugins/)、上游 `src/api/ChatButtons.tsx`、`src/webpack/common/utils.ts`（`UploadHandler.promptToUpload`）。
+- 输入栏的小锁控制自动收发，默认关闭。开启后，插件会混淆主聊天输入栏中的静态 PNG 和 JPEG，并尝试解码聊天中的可见图片。切换小锁会将当前频道的图片草稿统一切到新状态。
+- 用附件上的锁单独切换某张图。处理期间或失败时会暂停本次发送，避免误发原图。可以取消切换、移除附件，或等处理完成再发送。动画等不支持的图片需要单独切回原图或移除。
+- 输入栏的图片按钮保留本地处理功能。左键选择图片，混淆后加入草稿。右键选择本地 MoeGuard PNG，还原并下载，不加入草稿。
+- 混淆仍使用仓库的同一套图片协议。发送方和接收方需使用相同的盐值。可逆混淆无法提供端到端加密保护。
+
+## 收图与放大
+
+- 悬停在符合条件的 PNG 附件上可手动解码。短暂停留会检查文件头，确认是普通图后隐藏按钮。网络错误时保留重试入口。插件跳过剧透、被遮挡的图片和外站链接。
+- 自动模式会在图片进入视口后检查原附件的数据流。确认标记后显示解码进度，继续读取原文件，完成后一次显示还原图。与之前的分阶段预览相比，确认混淆后需要下载完整附件才能看到清晰图。
+- 还原图在原缩略图框内等比靠左显示。点击勾号切回混淆图，点击下载按钮保存还原的 PNG。左键点击已还原的图片打开本地查看器，可用滚轮缩放、拖动平移，也可点击图片切换倍率。左右方向键在同条消息中已解码的图片之间切换，按 Esc 关闭。
+- Discord 仍保留原附件地址。原生右键菜单中的复制、保存和打开链接可能得到混淆图。要保存还原图，请使用插件的下载按钮。
+- 空闲解码缓存最多存放 128 张 PNG、总计 256 MiB，空闲 60 分钟后过期。正在显示的图片单独保留，关闭插件时清理缓存。
+- 自动解码保留 32 MiB、16 × 1024² 像素及单边 65535 像素的上限。手动解码可尝试更大的文件，仍受可用内存和浏览器图像尺寸限制。发送端限制不变。
+
+## 开发验证
+
+在仓库根目录执行以下命令。草稿测试需要支持直接运行 TypeScript 的 Node.js 版本，例如 Node.js 24。
+
+```sh
+node build-equicord.js
+node --test tests/equicord.test.mjs tests/equicord-drafts.test.mjs
+node dev/equicord-link.mjs <Equicord源码目录> <对应版本的esbuild可执行文件> <已有输出目录>
+node dev/equicord-browser.mjs <Chrome可执行文件> <已有输出目录>
+```
+
+浏览器测试使用本地合成图片和独立的临时配置，检查缩略图和放大层的实际像素。真实客户端内的附件工具栏、自动收发和放大交互仍需单独验证。

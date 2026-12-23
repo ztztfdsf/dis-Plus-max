@@ -84,6 +84,39 @@ export async function checkChat(file, carrier, ok) {
             ctx.drawImage(pixel,0,0);
             ok([18,52,86].every((v,i)=>Math.abs(ctx.getImageData(0,0,1,1).data[i]-v)<=3),'chat:gallery-not-blank');
         } finally { pixel.close(); }
+        // Test the actual ClipboardItem, with a fake sink to avoid writing the user's clipboard.
+        let copied, copiedLink, saved;
+        Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+            write:async ([item])=>{copied=await item.getType('image/png');},
+            writeText:async value=>{copiedLink=value;}
+        }});
+        try {
+            const context=()=>{
+                large.dispatchEvent(new MouseEvent('contextmenu',{button:2,bubbles:true,cancelable:true,clientX:innerWidth-1,clientY:innerHeight-1}));
+                return modal.querySelector('[role="menu"]');
+            };
+            const menu=context();
+            const rect=menu.getBoundingClientRect();
+            ok(!menu.hidden && rect.right<=innerWidth && rect.bottom<=innerHeight,'chat:context-in-bounds');
+            menu.children[0].click();
+            await wait(()=>copied);
+            const original=await (await oldFetch(dl.href)).arrayBuffer();
+            const bytes=new Uint8Array(await copied.arrayBuffer());
+            const expected=new Uint8Array(original);
+            ok(copied.type==='image/png' && bytes.length===expected.length && bytes.every((v,i)=>v===expected[i]),'chat:copy-decoded-png');
+            modal.querySelector('a').onclick=e=>{e.preventDefault();saved=e.currentTarget.href;};
+            context().children[1].click();
+            ok(saved===dl.href,'chat:save-decoded-png');
+            context().children[2].click();
+            ok(copiedLink===a.url,'chat:copy-carrier-link');
+            context();
+            modal.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));
+            ok(menu.hidden && modal.open,'chat:close-menu-before-gallery');
+            copied=null;
+            modal.dispatchEvent(new KeyboardEvent('keydown',{key:'c',ctrlKey:true}));
+            await wait(()=>copied);
+            ok(copied.type==='image/png','chat:copy-keyboard');
+        } finally { delete navigator.clipboard; }
         modal.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));
         ok(!modal.isConnected && img.style.backgroundImage,'chat:gallery-close');
         anchor.classList.add('spoilerHidden');

@@ -32,6 +32,64 @@ export function openGallery(items, index, release) {
         bar.append(el);
     }
 
+    // A modal dialog is in the browser's top layer, above Discord's menu portal.
+    const menu = document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('aria-label', '图片操作');
+    menu.style.cssText = 'position:absolute;z-index:2;min-width:186px;padding:6px;background:var(--background-surface-higher,#202127);border:1px solid #8884;border-radius:10px;box-shadow:0 6px 24px #0006;color:var(--text-default,#eee);font:500 14px/20px var(--font-primary,sans-serif)';
+    menu.hidden = true;
+    const toast = document.createElement('div');
+    toast.setAttribute('role', 'status');
+    toast.style.cssText = 'position:absolute;bottom:24px;left:50%;transform:translateX(-50%);border-radius:8px;padding:8px 14px;background:#171820ee;color:white;pointer-events:none;font:14px/20px var(--font-primary,sans-serif)';
+    toast.hidden = true;
+    modal.append(menu, toast);
+    let toastTimer;
+    function hideMenu() {
+        if (menu.hidden) return;
+        menu.hidden = true;
+        modal.focus({ preventScroll: true });
+    }
+    async function copy(link = false) {
+        const item = items[index];
+        hideMenu();
+        let message;
+        try {
+            if (link) await navigator.clipboard.writeText(item.attachment);
+            else await navigator.clipboard.write([new ClipboardItem({ 'image/png': item.blob })]);
+            message = link ? '已复制混淆图链接' : '已复制解码图片';
+        } catch {
+            message = link ? '无法复制链接，请检查剪贴板权限' : '无法复制图片，请使用「保存图片」';
+        }
+        if (closed || items[index] !== item) return;
+        clearTimeout(toastTimer);
+        toast.textContent = message;
+        toast.hidden = false;
+        toastTimer = setTimeout(() => { toast.hidden = true; }, 2000);
+    }
+    function command(label, action) {
+        const el = document.createElement('button');
+        el.type = 'button';
+        el.setAttribute('role', 'menuitem');
+        el.textContent = label;
+        el.style.cssText = 'display:block;width:100%;padding:8px 10px;text-align:left;cursor:pointer;border:none;border-radius:5px;font:inherit;background:transparent;color:inherit';
+        el.onmouseenter = () => el.focus({ preventScroll: true });
+        el.onfocus = () => { el.style.background = 'var(--background-modifier-hover,#8883)'; };
+        el.onblur = () => { el.style.background = 'transparent'; };
+        el.onclick = () => { hideMenu(); action(); };
+        menu.append(el);
+    }
+    command('复制图片', () => copy());
+    command('保存图片', () => save.click());
+    command('复制混淆图链接', () => copy(true));
+    image.oncontextmenu = e => {
+        e.preventDefault();
+        e.stopPropagation();
+        drag = null;
+        menu.hidden = false;
+        menu.style.left = Math.max(4, Math.min(e.clientX, innerWidth - menu.offsetWidth - 6)) + 'px';
+        menu.style.top = Math.max(4, Math.min(e.clientY, innerHeight - menu.offsetHeight - 6)) + 'px';
+        menu.firstElementChild.focus({ preventScroll: true });
+    };
     let zoom = 1, x = 0, y = 0, drag, closed = false;
     function render() {
         const { width, height } = items[index];
@@ -46,6 +104,8 @@ export function openGallery(items, index, release) {
         image.style.cursor = zoom > 1 ? 'grab' : 'zoom-in';
     }
     function change(step) {
+        hideMenu();
+        toast.hidden = true;
         index = (index + step + items.length) % items.length;
         const { name, url } = items[index];
         zoom = 1;
@@ -61,6 +121,7 @@ export function openGallery(items, index, release) {
     function close() {
         if (closed) return;
         closed = true;
+        clearTimeout(toastTimer);
         closeCurrent = null;
         window.removeEventListener('resize', render);
         if (modal.open) modal.close();
@@ -77,7 +138,7 @@ export function openGallery(items, index, release) {
     image.onload = () => { status.textContent = ''; };
     image.onerror = () => { status.textContent = '图片加载失败，请关闭后重试'; };
     image.onpointerdown = e => {
-        if (e.button !== 0) return;
+        if (e.button !== 0 || !menu.hidden) return;
         image.setPointerCapture(e.pointerId);
         drag = { id: e.pointerId, x, y, startX: e.clientX, startY: e.clientY, moved: false };
     };
@@ -99,16 +160,35 @@ export function openGallery(items, index, release) {
     modal.onwheel = e => {
         e.preventDefault();
         e.stopPropagation();
+        if (!menu.hidden) return hideMenu();
         zoom = Math.max(1, Math.min(12, zoom * Math.exp(-e.deltaY * .002)));
         render();
     };
     modal.onkeydown = e => {
         e.stopPropagation();
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+            e.preventDefault();
+            void copy();
+            return;
+        }
+        if (!menu.hidden) {
+            if (e.key === 'Escape' || e.key === 'Tab') { e.preventDefault(); hideMenu(); }
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault();
+                const buttons = [...menu.children];
+                const step = e.key === 'ArrowDown' ? 1 : -1;
+                buttons[(buttons.indexOf(document.activeElement) + step + buttons.length) % buttons.length].focus();
+            }
+            return;
+        }
         if (e.key === 'Escape') { e.preventDefault(); close(); }
         if (items.length > 1 && e.key === 'ArrowLeft') change(-1);
         if (items.length > 1 && e.key === 'ArrowRight') change(1);
     };
-    modal.onclick = e => { if (e.target === modal) close(); };
+    modal.onclick = e => {
+        if (!menu.hidden && !menu.contains(e.target)) return hideMenu();
+        if (e.target === modal) close();
+    };
     modal.onclose = close;
     document.body.append(modal);
     try {

@@ -330,7 +330,9 @@ export function bindMessage(marker, message, salt, auto = false) {
         const pins = gallery.map(e => e.view.pinViewer());
         const release = () => pins.forEach(pin => pin.release());
         try {
-            openGallery(pins.map((pin, i) => ({...pin.item, name: gallery[i].a.filename})), startingIndex, release);
+            openGallery(pins.map((pin, i) => ({
+                ...pin.item, name: gallery[i].a.filename, attachment: gallery[i].url.href
+            })), startingIndex, release);
         } catch (error) {
             release();
             console.warn('MoeGuard：无法打开图片查看器', error);

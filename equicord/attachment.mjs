@@ -284,6 +284,7 @@ async function resolveJob(job, url, salt, automatic) {
         signal.throwIfAborted();
         job.width = ready.naturalWidth;
         job.height = ready.naturalHeight;
+        job.blob = blob;
         job.src = src;
         job.bytes = blob.size;
         rest(job);
@@ -327,7 +328,7 @@ export function acquireDecode(url, salt, onMarker, automatic) {
             const pin = () => {};
             job.listeners.add(pin);
             return {
-                item: { url: job.src, width: job.width, height: job.height },
+                item: { url: job.src, blob: job.blob, width: job.width, height: job.height },
                 release() { if (job.listeners.delete(pin)) rest(job); }
             };
         },

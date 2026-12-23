@@ -4,7 +4,8 @@ globalThis.MoeGuardFileMedia = function createFileMedia(core) {
     const maxBytes = 32 * 1024 * 1024;
     const maxPixels = 12 * 1024 * 1024;
     function dimensions(w, h, limit = maxPixels) {
-        if (!(w > 0 && h > 0 && w <= 65535 && h <= 65535 && w * h <= limit)) throw new Error('图片尺寸超过本地处理上限');
+        if (!(w > 0 && h > 0 && Number.isSafeInteger(w * h))) throw new Error('图片尺寸无效');
+        if (limit !== Infinity && (w > 65535 || h > 65535 || w * h > limit)) throw new Error('图片尺寸超过本地处理上限');
     }
     // Carrier padding/frame can make an otherwise supported input a little larger.
     const maxCarrierPixels = 16 * 1024 * 1024;
@@ -77,8 +78,8 @@ globalThis.MoeGuardFileMedia = function createFileMedia(core) {
         if (carrier.byteLength > maxBytes) throw new Error('生成的 PNG 超过本插件的 32 MiB 上限，未加入草稿');
         return new File([carrier], (file.name.replace(/\.[^.]*$/, '') || 'image') + '.png', { type: 'image/png' });
     }
-    async function restorePixels(img, bytes, salt) {
-        dimensions(img.width, img.height, maxCarrierPixels);
+    async function restorePixels(img, bytes, salt, limit = maxCarrierPixels) {
+        dimensions(img.width, img.height, limit);
         const dec = core.decodeImage(img, { salt });
         if (!dec.ok) throw new Error('无法还原：' + dec.reason);
         let out = await core.encodePngFast(dec);
@@ -86,14 +87,15 @@ globalThis.MoeGuardFileMedia = function createFileMedia(core) {
         if (chunks?.length) out = core.pngRestoreTextChunks(out, chunks);
         return out;
     }
-    async function decodeFile(file, salt) {
-        if (!file.size || file.size > maxBytes) throw new Error('文件为空或超过 32 MiB');
+    async function decodeFile(file, salt, manual = false) {
+        if (!file.size || (!manual && file.size > maxBytes)) throw new Error('文件为空或超过 32 MiB');
+        const limit = manual ? Infinity : maxCarrierPixels;
         const bytes = new Uint8Array(await file.arrayBuffer());
         if (!core.pngMarkerPayload(bytes.subarray(0, 128))) throw new Error('不是带 MoeGuard 标记的 PNG 原文件');
         if (core.pngReadMarker(bytes.subarray(0, 128), salt)?.saltOk === false) throw new Error('盐值不匹配');
         // restorePixels verifies the actual image metadata and both salt bytes before producing output.
-        checkPng(bytes, maxCarrierPixels);
-        return new Blob([await restorePixels(await pixels(file, maxCarrierPixels), bytes, salt)], { type: 'image/png' });
+        checkPng(bytes, limit);
+        return new Blob([await restorePixels(await pixels(file, limit), bytes, salt, limit)], { type: 'image/png' });
     }
     // 预览解码: 接 ImageData (本地缩略图 canvas 直读) 或 Blob, 产物是可直接上屏的 PNG。
     // tile 来自 moEg 标记里的权威 T; 未知时省略交给 decodePreview 按比例拟合。
@@ -109,5 +111,5 @@ globalThis.MoeGuardFileMedia = function createFileMedia(core) {
         const img = await pixels(blob, maxCarrierPixels);
         return previewPixels(img, opts);
     }
-    return {maxBytes, makeCarrier, encodeFile, restorePixels, decodeFile, previewBlob, previewPixels};
+    return {maxBytes, maxCarrierPixels, makeCarrier, encodeFile, restorePixels, decodeFile, previewBlob, previewPixels};
 };

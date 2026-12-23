@@ -1,4 +1,4 @@
-import { attachmentSource, autoPriority, acquireDecode, hasDecode, isOrdinary, isMarked, probeHeader, tileFor, paint } from './attachment.mjs';
+import { attachmentSource, autoPriority, acquireDecode, hasDecode, isOrdinary, isMarked, manualOnly, probeHeader, tileFor, paint } from './attachment.mjs';
 export { clearDecodes } from './attachment.mjs';
 
 const waiting = new Map();
@@ -169,7 +169,7 @@ function mount(row, img, entry, salt, live, auto) {
         lease = null;
         object = null;
         requested = confirmed = false;
-        status('idle', '', '点击解码此图');
+        status('idle', '', manualOnly(a) ? '大图，仅手动解码' : '点击解码此图');
     }
     reset();
     place();
@@ -226,7 +226,8 @@ function mount(row, img, entry, salt, live, auto) {
         if (object) { entry.manual = false; return reset(); }
         if (lease) {
             requested = true;
-            lease.promote();
+            entry.manual = true;
+            lease.requestManual();
             if (button.dataset.state !== 'busy') status('busy', '解码中…', '正在读取图片');
             visibility();
             return;

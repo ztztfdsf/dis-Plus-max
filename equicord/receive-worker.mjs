@@ -5,9 +5,9 @@ import { decodeFile } from './media.mjs';
 // The worker uses the same bundled codec as uploads. No import or fetch at runtime.
 const handler = `
 const decoder = globalThis.MoeGuardFileMedia(API);
-self.onmessage = async ({ data: { file, salt } }) => {
+self.onmessage = async ({ data: { file, salt, manual } }) => {
     try {
-        self.postMessage({ blob: await decoder.decodeFile(file, salt) });
+        self.postMessage({ blob: await decoder.decodeFile(file, salt, manual) });
     } catch (error) {
         self.postMessage({ error: error.message || '解码失败' });
     }
@@ -27,13 +27,13 @@ function createWorker() {
     return new Worker(sourceURL, { name: 'MoeGuard decode' });
 }
 
-function decode(file, salt, signal) {
+function decode(file, salt, signal, manual) {
     signal.throwIfAborted();
     if (!failed && !worker) {
         try { worker = createWorker(); }
         catch { terminate(); failed = true; }
     }
-    if (!worker) return decodeFile(file, salt);
+    if (!worker) return decodeFile(file, salt, manual);
     return new Promise((resolve, reject) => {
         const clean = () => {
             signal.removeEventListener('abort', abort);
@@ -49,7 +49,7 @@ function decode(file, salt, signal) {
             clean();
             terminate();
             failed = true;
-            resolve(decodeFile(file, salt));
+            resolve(decodeFile(file, salt, manual));
         };
         pending = abort;
         signal.addEventListener('abort', abort, { once: true });
@@ -60,13 +60,13 @@ function decode(file, salt, signal) {
         };
         worker.onerror = e => { console.warn('MoeGuard worker:', e.message, e.lineno); e.preventDefault(); fallback(); };
         worker.onmessageerror = fallback;
-        try { worker.postMessage({ file, salt }); }
+        try { worker.postMessage({ file, salt, manual }); }
         catch { fallback(); }
     });
 }
 
-export function decodeReceived(file, salt, signal) {
-    const result = tail.then(() => decode(file, salt, signal));
+export function decodeReceived(file, salt, signal, manual = false) {
+    const result = tail.then(() => decode(file, salt, signal, manual));
     tail = result.catch(() => {});
     return result;
 }

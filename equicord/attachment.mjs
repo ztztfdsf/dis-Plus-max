@@ -1,10 +1,10 @@
-import { maxBytes } from './media.mjs';
+import { maxBytes, maxCarrierPixels } from './media.mjs';
 import { decodeReceived, stopWorker } from './receive-worker.mjs';
 import core from './engine.mjs';
 
 // Only consider the original of an attachment the host gave this specific message.
 export function attachmentSource(a, channel) {
-    if (!a || !/^\d+$/.test(a.id) || !/^\d+$/.test(channel) || a.spoiler || a.flags || /^SPOILER_/i.test(a.filename || '') || !/\.png$/i.test(a.filename || '') || !(a.size > 0 && a.size <= maxBytes)) return null;
+    if (!a || !/^\d+$/.test(a.id) || !/^\d+$/.test(channel) || a.spoiler || a.flags || /^SPOILER_/i.test(a.filename || '') || !/\.png$/i.test(a.filename || '') || !(a.size > 0)) return null;
     try {
         const u = new URL(a.url);
         if (u.origin !== 'https://cdn.discordapp.com' || u.username || u.password || !u.pathname.startsWith(`/attachments/${channel}/${a.id}/`) || u.pathname.split('/').length !== 5) return null;
@@ -59,7 +59,12 @@ export async function probeHeader(url, signal) {
     } finally { void reader.cancel().catch(() => {}); }
 }
 
+export function manualOnly({size, width, height}) {
+    return size > maxBytes || width > 65535 || height > 65535 || width * height > maxCarrierPixels;
+}
+
 export function autoPriority(a, url) {
+    if (manualOnly(a)) return 0;
     if (ordinary.has(url.pathname)) return 0;
     if (isMarked(url)) return 3;
     if (!a.width || !a.height) return 1;
@@ -105,7 +110,7 @@ async function decodeAttachment(job, url, salt, signal, onMarker, automatic) {
         if (done) { ended = true; return; }
         if (size < head.length) head.set(value.subarray(0, head.length - size), size);
         size += value.length;
-        if (size > maxBytes) throw Error('附件超过 32 MiB');
+        if (!job.manual && size > maxBytes) throw Error('大图，请点击手动解码');
         chunks.push(value);
     }
     try {
@@ -114,12 +119,15 @@ async function decodeAttachment(job, url, salt, signal, onMarker, automatic) {
         if (!classify(url, header)) return null;
         const marker = core.pngReadMarker(header, salt);
         if (marker?.saltOk === false) throw Error('盐值不匹配');
+        const dimensions = new DataView(header.buffer, header.byteOffset, header.byteLength);
+        if (!job.manual && manualOnly({width: dimensions.getUint32(16), height: dimensions.getUint32(20), size: Number(response.headers.get('Content-Length'))}))
+            throw Error('大图，请点击手动解码');
         onMarker();
         await takeBody(job);
         try {
             signal.throwIfAborted();
             while (!ended) await read();
-            return await decodeReceived(new Blob(chunks, { type: 'image/png' }), salt, signal);
+            return await decodeReceived(new Blob(chunks, { type: 'image/png' }), salt, signal, job.manual);
         } finally { releaseBody(); }
     } finally {
         if (!ended) void reader.cancel().catch(() => {});
@@ -161,7 +169,7 @@ function rest(job) {
 
 async function resolveJob(job, url, salt, automatic) {
     const { signal } = job.controller;
-    const timeout = setTimeout(() => job.controller.abort(), 60_000);
+    if (!job.manual) job.timeout = setTimeout(() => job.controller.abort(), 60_000);
     let src;
     try {
         const blob = await decodeAttachment(job, url, salt, signal, () => {
@@ -180,7 +188,7 @@ async function resolveJob(job, url, salt, automatic) {
         rest(job);
         return src;
     } finally {
-        clearTimeout(timeout);
+        clearTimeout(job.timeout);
         if (!job.src) {
             if (src) URL.revokeObjectURL(src);
             evict(job);
@@ -196,10 +204,15 @@ export function acquireDecode(url, salt, onMarker, automatic) {
     const key = jobKey(url, salt);
     let job = jobs.get(key);
     if (!job) {
-        job = { key, listeners: new Set(), controller: new AbortController(), urgent: !automatic };
+        job = { key, listeners: new Set(), controller: new AbortController(), urgent: !automatic, manual: !automatic };
         jobs.set(key, job);
         job.promise = resolveJob(job, url, salt, automatic);
     }
+    function requestManual() {
+        job.manual = job.urgent = true;
+        clearTimeout(job.timeout);
+    }
+    if (!automatic) requestManual();
     wake(job);
     job.listeners.add(onMarker);
     return {
@@ -207,6 +220,7 @@ export function acquireDecode(url, salt, onMarker, automatic) {
         confirmed: job.confirmed,
         promise: job.promise,
         promote() { job.urgent = true; },
+        requestManual,
         release() { if (job.listeners.delete(onMarker)) rest(job); }
     };
 }

@@ -7,7 +7,8 @@ import { CloudUploadPlatform } from '@vencord/discord-types/enums';
 import { findByCodeLazy, findByPropsLazy } from '@webpack';
 import { ChannelStore, CloudUploader, DraftType, React, SelectedChannelStore, showToast, UploadAttachmentStore, UploadHandler, UploadManager } from '@webpack/common';
 import { bindMessage, clearDecodes } from './message.mjs';
-import { decodeFile, encodeFile } from './media.mjs';
+import { encodeFile } from './media.mjs';
+import { decodeReceived } from './receive-worker.mjs';
 import { createDrafts, isImageDraft } from './drafts';
 
 const settings = definePluginSettings({
@@ -114,7 +115,7 @@ const Tools: ChatBarButtonFactory = ({ channel, isMainChat, disabled, type }) =>
                 await UploadHandler.promptToUpload([carrier], channel, DraftType.ChannelMessage);
                 return;
             }
-            const plain = await decodeFile(file, salt);
+            const plain = await decodeReceived(file, salt, new AbortController().signal, true);
             if (!live()) return;
             const url = URL.createObjectURL(plain);
             try {

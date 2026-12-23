@@ -10,7 +10,7 @@ if (!footer.test(source)) throw new Error('core export changed; inspect before p
 fs.mkdirSync(out, { recursive: true });
 fs.writeFileSync(path.join(out, 'engine.mjs'), source.replace(footer, 'export default API;\n'));
 const { zipWrite } = require('./build.js');
-const files = ['index.tsx', 'file-media.js', 'media.mjs', 'media.d.mts', 'attachment.mjs', 'message.mjs', 'message.d.mts', 'drafts.ts', 'receive-worker.mjs', 'receive-worker.d.mts', 'README.md'];
+const files = ['index.tsx', 'file-media.js', 'media.mjs', 'media.d.mts', 'attachment.mjs', 'message.mjs', 'message.d.mts', 'drafts.ts', 'receive-worker.mjs', 'receive-worker.d.mts', 'viewer.mjs', 'README.md'];
 for (const f of files) fs.copyFileSync(path.join(root, 'equicord', f), path.join(out, f));
 fs.copyFileSync(path.join(root, 'LICENSE'), path.join(out, 'LICENSE'));
 // Allowlist source files: never ship QA screenshots, build logs, local settings or host binaries.

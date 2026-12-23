@@ -1,5 +1,11 @@
 import { attachmentSource, autoPriority, acquireDecode, hasDecode, isOrdinary, isMarked, manualOnly, probeHeader, tileFor, paint } from './attachment.mjs';
-export { clearDecodes } from './attachment.mjs';
+import { clearDecodes as clearCache } from './attachment.mjs';
+import { openGallery, closeGallery } from './viewer.mjs';
+
+export function clearDecodes() {
+    closeGallery();
+    clearCache();
+}
 
 const waiting = new Map();
 let checking = 0, active = 0;
@@ -253,6 +259,8 @@ function mount(row, img, entry, salt, live, auto) {
     }
     return {
         get img() { return img; },
+        get decoded() { return !!object && !disposed; },
+        pinViewer() { return lease.pinViewer(); },
         panel,
         resume() { if (resume) void run(!entry.manual); },
         retarget(next) {
@@ -286,6 +294,24 @@ function mount(row, img, entry, salt, live, auto) {
     };
 }
 
+function clickedImage(event, entry) {
+    const img = entry.view.img, target = event.target;
+    if (target === img) return true;
+    const link = target.closest('a[href]');
+    if (link) {
+        try {
+            const url = new URL(link.href);
+            return ['https://cdn.discordapp.com', 'https://media.discordapp.net'].includes(url.origin)
+                && url.pathname === entry.url.pathname;
+        } catch { return false; }
+    }
+    // Discord sometimes places a clickable surface over a non-interactive image.
+    const box = img.getBoundingClientRect();
+    if (event.clientX < box.left || event.clientX >= box.right || event.clientY < box.top || event.clientY >= box.bottom) return false;
+    return target === img.parentElement || target.parentElement === img.parentElement ||
+        !!target.closest('[class*="imageWrapper" i],[class*="imageContainer" i]')?.contains(img);
+}
+
 export function bindMessage(marker, message, salt, auto = false) {
     const row = marker.closest('[id^="chat-messages-"],[data-list-item-id^="chat-messages___"]');
     if (!row) return () => {};
@@ -295,6 +321,30 @@ export function bindMessage(marker, message, salt, auto = false) {
     const oldPos = row.style.position;
     const positioned = getComputedStyle(row).position === 'static';
     if (positioned) row.style.position = 'relative';
+    let disposed = false;
+    function zoom(event) {
+        if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        if (!(event.target instanceof Element) || event.target.closest('[data-moe-panel],button,a[download],[role="menuitem"]')) return;
+        if (!sameRow()) return;
+        const decoded = entries.filter(e => e.view?.decoded);
+        const selected = decoded.find(e => clickedImage(event, e));
+        if (!selected) return;
+        const gallery = decoded.filter(e => tileFor(row, e.url) === e.view.img);
+        const startingIndex = gallery.indexOf(selected);
+        if (startingIndex < 0) return;
+        const pins = gallery.map(e => e.view.pinViewer());
+        const release = () => pins.forEach(pin => pin.release());
+        try {
+            openGallery(pins.map((pin, i) => ({...pin.item, name: gallery[i].a.filename})), startingIndex, release);
+        } catch (error) {
+            release();
+            console.warn('MoeGuard：无法打开图片查看器', error);
+            return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+    }
+    row.addEventListener('click', zoom, true);
     function sync() {
         for (const entry of entries) {
             if (!entry.view && isOrdinary(entry.url)) continue;
@@ -324,6 +374,8 @@ export function bindMessage(marker, message, salt, auto = false) {
     observer.observe(row, { childList: true, subtree: true, attributes: true, attributeFilter: ['src','srcset','href','id','class','aria-hidden','data-spoiler','data-list-item-id'] });
     sync();
     return () => {
+        disposed = true;
+        row.removeEventListener('click', zoom, true);
         observer.disconnect();
         for (const entry of entries) {
             entry.view?.dispose();

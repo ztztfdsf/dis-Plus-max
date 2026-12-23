@@ -183,6 +183,8 @@ async function resolveJob(job, url, salt, automatic) {
         ready.src = src;
         await ready.decode();
         signal.throwIfAborted();
+        job.width = ready.naturalWidth;
+        job.height = ready.naturalHeight;
         job.src = src;
         job.bytes = blob.size;
         rest(job);
@@ -221,6 +223,15 @@ export function acquireDecode(url, salt, onMarker, automatic) {
         promise: job.promise,
         promote() { job.urgent = true; },
         requestManual,
+        // The viewer can outlive its chat row, including during channel switches.
+        pinViewer() {
+            const pin = () => {};
+            job.listeners.add(pin);
+            return {
+                item: { url: job.src, width: job.width, height: job.height },
+                release() { if (job.listeners.delete(pin)) rest(job); }
+            };
+        },
         release() { if (job.listeners.delete(onMarker)) rest(job); }
     };
 }
@@ -259,7 +270,7 @@ export function tileFor(row, url) {
 // Paint on the existing replaced element: its source, intrinsic size, focus target, rounded
 // clipping, and layout remain under Discord's control. Only our CSS properties are restored.
 export function paint(img, src, fade = false) {
-    const css = { 'background-image': `url("${src}")`, 'background-size': 'contain', 'background-position': 'center', 'background-repeat': 'no-repeat', 'object-position': '-100000px -100000px' };
+    const css = { 'background-image': `url("${src}")`, 'background-size': 'contain', 'background-position': 'left center', 'background-repeat': 'no-repeat', 'object-position': '-100000px -100000px' };
     const restore = [];
     for (const [k, v] of Object.entries(css)) {
         const old = img.style.getPropertyValue(k), priority = img.style.getPropertyPriority(k);
